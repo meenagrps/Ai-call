@@ -3,19 +3,25 @@ name: Auto Deploy to Oracle Cloud
 on:
   push:
     branches: [ "main" ]
+  workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
       - name: Pull latest code and restart server
-        uses: appleboy/ssh-action@v1.2.0
+        uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.ORACLE_HOST }}
-          username: ubuntu
+          username: opc
+          port: 22
           key: ${{ secrets.ORACLE_KEY }}
           script: |
-            cd /home/ubuntu/app
+            export PATH=$PATH:/usr/local/bin:/usr/bin
+            if [ ! -d "/home/opc/app" ]; then
+              git clone https://github.com/meenagrps/Ai-call.git /home/opc/app
+            fi
+            cd /home/opc/app
             git fetch origin main
             git reset --hard origin/main
             npm install
