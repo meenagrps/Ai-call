@@ -1,7 +1,7 @@
-
 import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
+import { spawn } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -38,13 +38,32 @@ const AUTH_DIR = path.resolve(process.env.AUTH_DIR || './auth_info');
 const TMP_BASE = path.join(os.tmpdir(), 'meena-voice');
 const AUDIO_PATH = path.join(TMP_BASE, 'tts_output.mp3');
 const AUDIO_TMP_PATH = path.join(TMP_BASE, 'tts_output.tmp.mp3');
+const CUSTOM_INCOMING_PATH = path.join(TMP_BASE, 'custom_incoming.mp3');
+const CUSTOM_INCOMING_TMP_PATH = path.join(TMP_BASE, 'custom_incoming.tmp.mp3');
 const INCOMING_CACHE_DIR = path.join(TMP_BASE, 'incoming_cache');
 
 const MAX_TTS_CHARS = 15_000;
+const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB hard stream cap (zero RAM buffering)
 const MAX_CONCURRENT_INCOMING = 1; // Prevent parallel WebRTC/ffmpeg decoding OOM on 512 MB RAM
+const INCOMING_AUDIO_WARMUP_MS = 1_000; // Wait for WebRTC/SRTP audio path to stabilize after Active
+const OUTGOING_AUDIO_WARMUP_MS = 750; // Prevent clipping the first word when receiver answers
+const LAST_CALL_TTL_MS = 5 * 60 * 1000; // 5-minute retention for Last Called Contact Status
 const RECONNECT_BASE_MS = 3_000;
 const RECONNECT_MAX_MS = 30_000;
 const DASHBOARD_PASSWORD = (process.env.DASHBOARD_PASSWORD || '').trim();
+
+const ALLOWED_AUDIO_EXTS = new Set([
+  '.mp3',
+  '.m4a',
+  '.wav',
+  '.ogg',
+  '.opus',
+  '.aac',
+  '.webm',
+  '.flac',
+  '.amr',
+  '.3gp',
+]);
 
 // Lightweight silent Pino-compatible logger for Baileys (prevents log-buffer RAM bloat)
 const silentLogger = {
@@ -78,6 +97,10 @@ const INCOMING_TAMIL_VOICES = [
   { engine: 'edge', voice: 'ta-IN-ValluvarNeural', label: 'Tamil Male (Valluvar)' },
 ];
 
+// Default Auto WhatsApp Follow-Up Text
+const DEFAULT_FOLLOWUP_TEXT =
+  'வணக்கம்! மீனா மார்க்கெட்டிங்கிற்கு அழைத்தமைக்கு நன்றி. எங்களது குழுவினர் விரைவில் உங்களை தொடர்பு கொள்வார்கள்.';
+
 // ---------------------------------------------------------------------------
 // Runtime State
 // ---------------------------------------------------------------------------
@@ -88,13 +111,27 @@ let qrVersion = 0;
 let connectionStatus = 'connecting'; // connecting | waiting_for_qr | connected | disconnected
 let isStartingWA = false;
 let isShuttingDown = false;
+let isLoggingOut = false;
 let reconnectTimer = null;
 let reconnectAttempts = 0;
 
-// Incoming Auto-Answer State
+// Incoming Auto-Answer & Advanced Incoming Settings State
 let autoAnswerEnabled = true;
+let incomingMode = 'random'; // 'random' | 'custom'
+let customIncomingText = '';
+let customIncomingVoice = 'ta-IN-PallaviNeural';
+let customIncomingReady = false;
+let customIncomingLabel = 'Custom Greeting';
+let incomingFollowUpEnabled = false;
+let outgoingMissedFollowUpEnabled = false;
+let followUpText = DEFAULT_FOLLOWUP_TEXT;
+
 let lastIncomingInfo = 'No incoming calls answered yet.';
 let activeIncomingCalls = 0;
+const incomingLog = []; // Capped at 5 entries (zero memory bloat)
+
+// Last Called Contact Status (Auto-expires after 5 minutes; overwritten on next call)
+let lastCallSummary = null;
 
 // Active runtime handles for outgoing call instant cancellation
 let activeCall = null;
@@ -104,7 +141,11 @@ let activeDelayTimer = null;
 
 let audioReady = false;
 let audioVersion = 0;
+let audioSourceLabel = 'Audio Ready — Preview before calling';
 let isGeneratingAudio = false;
+let isGeneratingCustomIncoming = false;
+
+let resolvedFfmpegBin = null;
 
 let campaignState = {
   running: false,
@@ -112,7 +153,7 @@ let campaignState = {
   currentCall: 0,
   totalCalls: 0,
   nextCallAt: null,
-  statusText: 'Idle — ready to generate audio and call.',
+  statusText: 'Idle — ready to generate or upload audio and call.',
 };
 
 // ---------------------------------------------------------------------------
@@ -149,10 +190,34 @@ if (DASHBOARD_PASSWORD) {
 // ---------------------------------------------------------------------------
 // Utility Helpers
 // ---------------------------------------------------------------------------
+function formatISTTime(date = new Date()) {
+  return date.toLocaleTimeString('en-IN', {
+    timeZone: 'Asia/Kolkata',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1048576) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / 1048576).toFixed(2)} MB`;
+}
+
+function pushIncomingLog(message) {
+  const entry = `[${formatISTTime()}] ${message}`;
+  incomingLog.unshift(entry);
+  if (incomingLog.length > 5) incomingLog.length = 5;
+  console.log(`[Incoming] ${message}`);
+}
+
 async function ensureTempDirs() {
   await fs.mkdir(TMP_BASE, { recursive: true });
   await fs.mkdir(INCOMING_CACHE_DIR, { recursive: true });
   await fs.unlink(AUDIO_TMP_PATH).catch(() => {});
+  await fs.unlink(CUSTOM_INCOMING_TMP_PATH).catch(() => {});
 }
 
 function getMemoryStatsMB() {
@@ -163,6 +228,201 @@ function getMemoryStatsMB() {
     heapTotalMB: Math.round(mem.heapTotal / 1048576),
     limitMB: 512,
   };
+}
+
+// Auto-detect ffmpeg binary (process.env.FFMPEG_PATH -> ffmpeg-static -> system ffmpeg)
+async function getFfmpegBinary() {
+  if (resolvedFfmpegBin) return resolvedFfmpegBin;
+  if (process.env.FFMPEG_PATH) {
+    resolvedFfmpegBin = process.env.FFMPEG_PATH;
+    return resolvedFfmpegBin;
+  }
+  try {
+    const mod = await import('ffmpeg-static');
+    if (mod?.default) {
+      resolvedFfmpegBin = mod.default;
+      return resolvedFfmpegBin;
+    }
+  } catch {}
+  resolvedFfmpegBin = 'ffmpeg';
+  return resolvedFfmpegBin;
+}
+
+// Zero-RAM-Buffer streaming upload directly from HTTP request to /tmp on disk
+function streamRequestToFile(req, destPath, maxBytes = MAX_UPLOAD_BYTES) {
+  return new Promise((resolve, reject) => {
+    const out = createWriteStream(destPath);
+    let receivedBytes = 0;
+    let settled = false;
+
+    const fail = (err, statusCode = 400) => {
+      if (settled) return;
+      settled = true;
+      req.pause();
+      out.destroy();
+      fs.unlink(destPath).catch(() => {});
+      err.statusCode = statusCode;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      receivedBytes += chunk.length;
+      if (receivedBytes > maxBytes) {
+        return fail(
+          new Error(`File too large. Maximum allowed size is ${formatBytes(maxBytes)}.`),
+          413
+        );
+      }
+      if (!out.write(chunk)) {
+        req.pause();
+        out.once('drain', () => {
+          if (!settled) req.resume();
+        });
+      }
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      out.end((err) => {
+        if (err) return fail(err, 500);
+        if (receivedBytes < 100) {
+          return fail(new Error('Uploaded audio file is empty or invalid.'), 400);
+        }
+        settled = true;
+        resolve(receivedBytes);
+      });
+    });
+
+    req.on('aborted', () => fail(new Error('Upload aborted by client.'), 499));
+    req.on('error', (err) => fail(err, 500));
+    out.on('error', (err) => fail(err, 500));
+  });
+}
+
+// Single-threaded ffmpeg compression & normalization (24 kHz mono 48 kbps MP3 — Render 512 MB safe)
+async function compressAudioForVoIP(inputPath, outputPath, ext) {
+  const ffmpegBin = await getFfmpegBinary();
+
+  return new Promise((resolve, reject) => {
+    const args = [
+      '-y',
+      '-hide_banner',
+      '-loglevel',
+      'error',
+      '-threads',
+      '1',
+      '-i',
+      inputPath,
+      '-vn',
+      '-ac',
+      '1',
+      '-ar',
+      '24000',
+      '-b:a',
+      '48k',
+      '-f',
+      'mp3',
+      outputPath,
+    ];
+
+    const proc = spawn(ffmpegBin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '';
+    let timedOut = false;
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        proc.kill('SIGKILL');
+      } catch {}
+    }, 45_000);
+
+    proc.stderr.on('data', (d) => {
+      if (stderr.length < 1000) stderr += d.toString();
+    });
+
+    proc.on('error', async (err) => {
+      clearTimeout(timer);
+      // Graceful fallback if ffmpeg is missing on PATH and file is already MP3
+      if (err.code === 'ENOENT' && ext === '.mp3') {
+        try {
+          await fs.rename(inputPath, outputPath);
+          return resolve({ compressed: false });
+        } catch (moveErr) {
+          return reject(moveErr);
+        }
+      }
+      reject(new Error(`Audio converter unavailable (${err.message}).`));
+    });
+
+    proc.on('close', (code) => {
+      clearTimeout(timer);
+      if (timedOut) {
+        return reject(new Error('Audio compression timed out. Try a shorter clip.'));
+      }
+      if (code !== 0) {
+        return reject(new Error(stderr.trim() || `Audio conversion failed (exit ${code}).`));
+      }
+      resolve({ compressed: true });
+    });
+  });
+}
+
+// Sanitize uploaded filename and check extension
+function parseUploadFilename(rawHeader) {
+  let decoded = 'audio.mp3';
+  try {
+    decoded = decodeURIComponent(String(rawHeader || 'audio.mp3'));
+  } catch {
+    decoded = String(rawHeader || 'audio.mp3');
+  }
+  const base = path.basename(decoded).replace(/[^\w.\-\s()]/g, '').trim() || 'audio.mp3';
+  const ext = path.extname(base).toLowerCase() || '.mp3';
+  return { base: base.slice(0, 80), ext };
+}
+
+// Normalize single or multi-number input safely (fixes 10-digit Indian numbers starting with "91")
+function normalizePhoneNumbers(rawInput) {
+  const tokens = String(rawInput || '')
+    .split(/[\n,;]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const valid = [];
+  const seen = new Set();
+
+  for (const token of tokens) {
+    let digits = token.replace(/\D/g, '');
+    if (digits.length === 11 && digits.startsWith('0')) {
+      digits = digits.slice(1);
+    }
+    let full = null;
+    if (digits.length === 10) {
+      full = `91${digits}`;
+    } else if (digits.length === 12 && digits.startsWith('91')) {
+      full = digits;
+    } else if (digits.length >= 11 && digits.length <= 15) {
+      full = digits;
+    }
+    if (full && !seen.has(full)) {
+      seen.add(full);
+      valid.push(full);
+    }
+  }
+  return valid;
+}
+
+// Safely send optional WhatsApp text follow-up without throwing
+async function sendFollowUpMessage(jid, text) {
+  const cleanText = String(text || '').trim();
+  if (!sock || connectionStatus !== 'connected' || !jid || !cleanText) return false;
+  try {
+    await sock.sendMessage(jid, { text: cleanText });
+    return true;
+  } catch (err) {
+    console.error('[Follow-Up Text Error]', err?.message || err);
+    return false;
+  }
 }
 
 // 1. Escape XML special chars so Edge TTS SSML never breaks
@@ -238,24 +498,27 @@ async function generateEdgeTTSToFile(text, voice, outPath) {
   }
 }
 
-// 4. Write MP3 directly to disk via Google TTS (low RAM footprint)
+// 4. Write MP3 sequentially to disk via Google TTS (avoids 429 rate limits & RAM spikes)
 async function generateGoogleTTSToFile(text, lang, outPath) {
-  const results = await googleTTS.getAllAudioBase64(text, {
-    lang,
-    slow: false,
-    host: 'https://translate.google.com',
-    timeout: 15_000,
-  });
-
+  const batches = splitText(text, 900);
   const fileStream = createWriteStream(outPath);
   let totalBytes = 0;
 
   try {
-    for (const r of results) {
-      const buf = Buffer.from(r.base64, 'base64');
-      totalBytes += buf.length;
-      if (!fileStream.write(buf)) {
-        await new Promise((resolve) => fileStream.once('drain', resolve));
+    for (const batch of batches) {
+      const results = await googleTTS.getAllAudioBase64(batch, {
+        lang,
+        slow: false,
+        host: 'https://translate.google.com',
+        timeout: 15_000,
+      });
+
+      for (const r of results) {
+        const buf = Buffer.from(r.base64, 'base64');
+        totalBytes += buf.length;
+        if (!fileStream.write(buf)) {
+          await new Promise((resolve) => fileStream.once('drain', resolve));
+        }
       }
     }
 
@@ -302,32 +565,98 @@ async function getOrCreateIncomingAudio(msgIndex, voiceIndex) {
   return { filePath: cacheFile, voiceLabel: usedVoiceLabel };
 }
 
-// 5. Handle Incoming Call: Answer -> Play Cached/Generated Random Tamil Message -> Hang Up
+// Pre-warm 2 incoming Tamil greetings at startup so incoming calls accept & speak immediately
+async function prewarmIncomingCache() {
+  try {
+    await getOrCreateIncomingAudio(0, 0);
+    await getOrCreateIncomingAudio(1, 1);
+    console.log('[Cache] Pre-warmed 2 Tamil incoming greetings in /tmp.');
+  } catch (err) {
+    console.error('[Cache Pre-warm Warning]', err?.message || err);
+  }
+}
+
+// Pick an already-cached incoming file instantly if available, otherwise generate on demand
+async function resolveIncomingAudioFast() {
+  if (incomingMode === 'custom' && customIncomingReady) {
+    try {
+      const stat = await fs.stat(CUSTOM_INCOMING_PATH);
+      if (stat.size > 100) {
+        return { filePath: CUSTOM_INCOMING_PATH, voiceLabel: customIncomingLabel };
+      }
+    } catch {
+      customIncomingReady = false;
+    }
+  }
+
+  const msgIndex = Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length);
+  const voiceIndex = Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length);
+  const targetCache = path.join(INCOMING_CACHE_DIR, `msg_${msgIndex}_v_${voiceIndex}.mp3`);
+
+  try {
+    const stat = await fs.stat(targetCache);
+    if (stat.size > 100) {
+      return { filePath: targetCache, voiceLabel: INCOMING_TAMIL_VOICES[voiceIndex].label };
+    }
+  } catch {
+    // Not cached yet — warm requested one in background and use pre-warmed greeting immediately
+    getOrCreateIncomingAudio(msgIndex, voiceIndex).catch(() => {});
+    for (const [mIdx, vIdx] of [
+      [0, 0],
+      [1, 1],
+    ]) {
+      const fallbackPath = path.join(INCOMING_CACHE_DIR, `msg_${mIdx}_v_${vIdx}.mp3`);
+      try {
+        const stat = await fs.stat(fallbackPath);
+        if (stat.size > 100) {
+          return { filePath: fallbackPath, voiceLabel: INCOMING_TAMIL_VOICES[vIdx].label };
+        }
+      } catch {}
+    }
+  }
+
+  return getOrCreateIncomingAudio(msgIndex, voiceIndex);
+}
+
+// 5. Handle Incoming Call: Subscribe -> Accept Immediately -> Warmup -> Play -> Hang Up
 async function handleIncomingCall(call) {
   if (!autoAnswerEnabled || isShuttingDown) return;
 
   // Enforce strict VoIP concurrency cap to stay safely under Render's 512 MB RAM ceiling
   if (activeIncomingCalls >= MAX_CONCURRENT_INCOMING || activeCall) {
-    console.log('[Incoming] Skipped auto-answer because another call is currently active.');
+    pushIncomingLog('Skipped incoming call (another call is currently active).');
     return;
   }
 
   activeIncomingCalls += 1;
-  const caller = (call.peerJid || call.from || 'Unknown').split('@')[0];
-  const msgIndex = Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length);
-  const voiceIndex = Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length);
+  const peerJid = call.peerJid || call.from || '';
+  const caller = (peerJid || 'Unknown').split('@')[0];
 
   let player = null;
   let cleaned = false;
   let safetyTimer = null;
+  let warmupTimer = null;
+  let fallbackStartTimer = null;
+  let hasStartedPlayback = false;
+  let enteredPlaying = false;
+  let acceptedAt = null;
+  let followUpSent = false;
 
-  const cleanup = () => {
+  const cleanup = (reason = 'done') => {
     if (cleaned) return;
     cleaned = true;
     activeIncomingCalls = Math.max(0, activeIncomingCalls - 1);
     if (safetyTimer) {
       clearTimeout(safetyTimer);
       safetyTimer = null;
+    }
+    if (warmupTimer) {
+      clearTimeout(warmupTimer);
+      warmupTimer = null;
+    }
+    if (fallbackStartTimer) {
+      clearTimeout(fallbackStartTimer);
+      fallbackStartTimer = null;
     }
     try {
       player?.stop();
@@ -337,58 +666,117 @@ async function handleIncomingCall(call) {
       call?.removeAllListeners?.();
     } catch {}
     player = null;
+    pushIncomingLog(`+${caller} ended (${reason}).`);
+
+    if (incomingFollowUpEnabled && !followUpSent && peerJid) {
+      followUpSent = true;
+      sendFollowUpMessage(peerJid, followUpText).then((sent) => {
+        if (sent) pushIncomingLog(`Sent WhatsApp follow-up text to +${caller}.`);
+      });
+    }
   };
 
+  // Start safety cap BEFORE awaiting anything so activeIncomingCalls can never get stuck
+  safetyTimer = setTimeout(() => {
+    try {
+      call.hangup();
+    } catch {}
+    cleanup('safety_timeout');
+  }, 45_000);
+
   try {
-    const { filePath, voiceLabel } = await getOrCreateIncomingAudio(msgIndex, voiceIndex);
+    pushIncomingLog(`Ringing from +${caller}...`);
+    const { filePath, voiceLabel } = await resolveIncomingAudioFast();
 
-    await call.accept();
-    lastIncomingInfo = `Answered +${caller} (${voiceLabel}) at ${new Date().toLocaleTimeString('en-IN', {
-      timeZone: 'Asia/Kolkata',
-    })}`;
-    console.log(`[Incoming] ${lastIncomingInfo}`);
-
+    // Create & subscribe player BEFORE accept() so the audio pipeline is bound prior to ICE/SRTP active
     player = createAudioPlayer();
     call.subscribe(player);
 
-    let hasPlayed = false;
-    const startPlayback = () => {
-      if (hasPlayed || cleaned) return;
-      hasPlayed = true;
-      player.play(createAudioResource(filePath));
+    const triggerPlayback = (source) => {
+      if (hasStartedPlayback || cleaned) return;
+      hasStartedPlayback = true;
+      if (fallbackStartTimer) {
+        clearTimeout(fallbackStartTimer);
+        fallbackStartTimer = null;
+      }
+
+      // Give caller's handset ~1s to switch from ringtone to VoIP speaker
+      warmupTimer = setTimeout(() => {
+        if (cleaned || !player) return;
+        try {
+          pushIncomingLog(`Playing ${voiceLabel} to +${caller} (${source})...`);
+          player.play(createAudioResource(filePath));
+        } catch (err) {
+          pushIncomingLog(`Playback error for +${caller}: ${err?.message || err}`);
+          try {
+            call.hangup();
+          } catch {}
+          cleanup('play_error');
+        }
+      }, INCOMING_AUDIO_WARMUP_MS);
     };
 
-    // Hang up as soon as the Tamil greeting finishes
+    player.on(AudioPlayerStatus.Playing, () => {
+      enteredPlaying = true;
+      pushIncomingLog(`Audio live on +${caller}.`);
+    });
+
+    player.on('error', (err) => {
+      pushIncomingLog(`AudioPlayer error on +${caller}: ${err?.message || err}`);
+      try {
+        call.hangup();
+      } catch {}
+      cleanup('player_error');
+    });
+
+    // Hang up only AFTER playback actually entered Playing state and returned to Idle
     player.on(AudioPlayerStatus.Idle, () => {
-      if (hasPlayed) {
-        try { call.hangup(); } catch {}
-        cleanup();
+      if (enteredPlaying) {
+        const durSec = acceptedAt ? Math.max(1, Math.round((Date.now() - acceptedAt) / 1000)) : 0;
+        lastIncomingInfo = `Answered +${caller} (${voiceLabel}, ~${durSec}s) at ${formatISTTime()}`;
+        try {
+          call.hangup();
+        } catch {}
+        cleanup('finished_speaking');
       }
     });
 
     call.on('stateChange', (_oldState, newState) => {
-      if (newState.status === CallStatus.Active) {
-        startPlayback();
+      const status = newState?.status;
+      if (status === CallStatus.Active) {
+        acceptedAt = acceptedAt || Date.now();
+        triggerPlayback('state_active');
       }
-      if (newState.status === CallStatus.Ended) {
-        cleanup();
+      if (status === CallStatus.Ended) {
+        cleanup('caller_ended');
       }
     });
 
-    // If call is already active immediately after accept()
-    if (call.state?.status === CallStatus.Active) {
-      startPlayback();
-    }
+    // Accept the call now that listeners & player subscription are ready
+    await call.accept();
+    acceptedAt = Date.now();
+    lastIncomingInfo = `Answered +${caller} (${voiceLabel}) at ${formatISTTime()}`;
+    pushIncomingLog(`Accepted +${caller} (${voiceLabel}).`);
 
-    // Safety cap: hang up after 45 seconds max
-    safetyTimer = setTimeout(() => {
-      try { call.hangup(); } catch {}
-      cleanup();
-    }, 45_000);
+    // Handle cases where call is already Active immediately after accept()
+    const currentStatus = call.state?.status ?? call.status;
+    if (currentStatus === CallStatus.Active) {
+      triggerPlayback('immediate_active');
+    } else {
+      // Fallback: if baileys-voip misses emitting Active after accept(), start playback after 1.5s
+      fallbackStartTimer = setTimeout(() => {
+        const st = call.state?.status ?? call.status;
+        if (!hasStartedPlayback && !cleaned && st !== CallStatus.Ended) {
+          triggerPlayback('accept_fallback');
+        }
+      }, 1_500);
+    }
   } catch (err) {
-    console.error('[Incoming Call Error]', err?.message || err);
-    try { call.hangup(); } catch {}
-    cleanup();
+    pushIncomingLog(`Incoming error for +${caller}: ${err?.message || err}`);
+    try {
+      call.hangup();
+    } catch {}
+    cleanup('exception');
   }
 }
 
@@ -415,7 +803,7 @@ function teardownWhatsApp() {
 }
 
 function scheduleReconnect() {
-  if (isShuttingDown || reconnectTimer) return;
+  if (isShuttingDown || isLoggingOut || reconnectTimer) return;
   const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, reconnectAttempts));
   reconnectAttempts = Math.min(reconnectAttempts + 1, 5);
   console.log(`[WhatsApp] Reconnecting in ${Math.round(delay / 1000)}s...`);
@@ -453,7 +841,7 @@ async function startWhatsApp() {
 
     calls = createCallManager(sock);
 
-    // Listen for incoming calls and auto-answer with random Tamil message
+    // Listen for incoming calls and auto-answer with Tamil message
     calls.on('incoming', (call) => {
       handleIncomingCall(call);
     });
@@ -481,6 +869,8 @@ async function startWhatsApp() {
 
       if (connection === 'close') {
         connectionStatus = 'disconnected';
+        latestQR = null;
+        qrVersion = 0;
         const statusCode = lastDisconnect?.error?.output?.statusCode;
         const loggedOut = statusCode === DisconnectReason.loggedOut;
 
@@ -513,12 +903,15 @@ function cancellableDelay(ms) {
   });
 }
 
-// 9. Place Single Outgoing Call — Starts Audio ONLY When Answered
+// 9. Place Single Outgoing Call — Starts Audio ONLY When Answered & Tracks Exact Listen Duration
 function placeSingleCall(jid, audioPath) {
   return new Promise(async (resolve) => {
     let finished = false;
-    let hasPlayed = false;
+    let hasStartedPlayback = false;
+    let enteredPlaying = false;
+    let answeredAt = null;
     let ringTimeout = null;
+    let warmupTimer = null;
     let maxCallTimeout = null;
 
     const cleanup = (reason) => {
@@ -527,6 +920,10 @@ function placeSingleCall(jid, audioPath) {
       if (ringTimeout) {
         clearTimeout(ringTimeout);
         ringTimeout = null;
+      }
+      if (warmupTimer) {
+        clearTimeout(warmupTimer);
+        warmupTimer = null;
       }
       if (maxCallTimeout) {
         clearTimeout(maxCallTimeout);
@@ -541,16 +938,25 @@ function placeSingleCall(jid, audioPath) {
       } catch {}
       activePlayer = null;
       activeCall = null;
-      resolve(reason);
+
+      const answered = Boolean(answeredAt);
+      const listenedSec = answered
+        ? Math.max(1, Math.round((Date.now() - answeredAt) / 1000))
+        : 0;
+      const completedAudio = reason === 'finished_speaking';
+
+      resolve({ reason, answered, listenedSec, completedAudio });
     };
 
     try {
-      if (!calls) return cleanup('whatsapp_not_ready');
+      if (!calls || connectionStatus !== 'connected') return cleanup('whatsapp_not_ready');
       const call = await calls.place(jid);
       activeCall = call;
 
       if (campaignState.cancelled) {
-        try { call.hangup(); } catch {}
+        try {
+          call.hangup();
+        } catch {}
         return cleanup('cancelled');
       }
 
@@ -558,39 +964,79 @@ function placeSingleCall(jid, audioPath) {
       activePlayer = player;
       call.subscribe(player);
 
+      const startOutgoingPlayback = () => {
+        if (hasStartedPlayback || finished) return;
+        hasStartedPlayback = true;
+        answeredAt = Date.now();
+        if (ringTimeout) {
+          clearTimeout(ringTimeout);
+          ringTimeout = null;
+        }
+        campaignState.statusText = `Call ${campaignState.currentCall}/${campaignState.totalCalls}: Answered — speaking...`;
+
+        warmupTimer = setTimeout(() => {
+          if (finished || !activePlayer) return;
+          try {
+            player.play(createAudioResource(audioPath));
+          } catch (err) {
+            console.error('[Outgoing Play Error]', err?.message || err);
+            try {
+              call.hangup();
+            } catch {}
+            cleanup(`play_error: ${err?.message || err}`);
+          }
+        }, OUTGOING_AUDIO_WARMUP_MS);
+      };
+
       ringTimeout = setTimeout(() => {
-        if (!hasPlayed) {
+        if (!hasStartedPlayback) {
           campaignState.statusText = `Call ${campaignState.currentCall}/${campaignState.totalCalls}: No answer (timed out).`;
-          try { call.hangup(); } catch {}
+          try {
+            call.hangup();
+          } catch {}
           cleanup('no_answer');
         }
       }, 45_000);
 
+      player.on(AudioPlayerStatus.Playing, () => {
+        enteredPlaying = true;
+      });
+
+      player.on('error', (err) => {
+        console.error('[Outgoing AudioPlayer Error]', err?.message || err);
+        try {
+          call.hangup();
+        } catch {}
+        cleanup(`player_error: ${err?.message || err}`);
+      });
+
       player.on(AudioPlayerStatus.Idle, () => {
-        if (hasPlayed) {
-          try { call.hangup(); } catch {}
+        if (enteredPlaying) {
+          try {
+            call.hangup();
+          } catch {}
           cleanup('finished_speaking');
         }
       });
 
       call.on('stateChange', (_oldState, newState) => {
-        if (newState.status === CallStatus.Active && !hasPlayed) {
-          hasPlayed = true;
-          if (ringTimeout) {
-            clearTimeout(ringTimeout);
-            ringTimeout = null;
-          }
-          campaignState.statusText = `Call ${campaignState.currentCall}/${campaignState.totalCalls}: Answered — speaking...`;
-          player.play(createAudioResource(audioPath));
+        if (newState?.status === CallStatus.Active && !hasStartedPlayback) {
+          startOutgoingPlayback();
         }
 
-        if (newState.status === CallStatus.Ended) {
-          cleanup('ended');
+        if (newState?.status === CallStatus.Ended) {
+          cleanup(answeredAt ? 'ended_early' : 'rejected_or_unanswered');
         }
       });
 
+      if ((call.state?.status ?? call.status) === CallStatus.Active && !hasStartedPlayback) {
+        startOutgoingPlayback();
+      }
+
       maxCallTimeout = setTimeout(() => {
-        try { call.hangup(); } catch {}
+        try {
+          call.hangup();
+        } catch {}
         cleanup('max_timeout');
       }, 900_000);
     } catch (err) {
@@ -605,8 +1051,12 @@ function cancelActiveCampaign() {
   campaignState.nextCallAt = null;
   campaignState.statusText = 'Cancelled by user.';
 
-  try { activePlayer?.stop(); } catch {}
-  try { activeCall?.hangup(); } catch {}
+  try {
+    activePlayer?.stop();
+  } catch {}
+  try {
+    activeCall?.hangup();
+  } catch {}
 
   if (activeDelayTimer) {
     clearTimeout(activeDelayTimer);
@@ -616,6 +1066,41 @@ function cancelActiveCampaign() {
     activeDelayResolve();
     activeDelayResolve = null;
   }
+}
+
+// Helper to record the 5-minute Last Called Contact Summary (overwrites previous contact)
+function recordLastCallSummary(fullNumber, result) {
+  let statusLabel = 'Unanswered';
+  let statusType = 'warn';
+
+  if (result.answered) {
+    statusLabel = result.completedAudio ? 'Answered (Full Message)' : 'Answered (Hung Up Early)';
+    statusType = 'ok';
+  } else if (result.reason === 'no_answer') {
+    statusLabel = 'No Answer (Timed Out)';
+    statusType = 'warn';
+  } else if (result.reason === 'rejected_or_unanswered') {
+    statusLabel = 'Rejected / Missed';
+    statusType = 'warn';
+  } else if (result.reason === 'cancelled') {
+    statusLabel = 'Cancelled';
+    statusType = 'muted';
+  } else {
+    statusLabel = 'Failed';
+    statusType = 'err';
+  }
+
+  const now = Date.now();
+  lastCallSummary = {
+    phone: `+${fullNumber}`,
+    answered: result.answered,
+    listenedSec: result.listenedSec,
+    completedAudio: result.completedAudio,
+    statusLabel,
+    statusType,
+    timestamp: formatISTTime(new Date(now)),
+    expiresAt: now + LAST_CALL_TTL_MS,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -635,7 +1120,13 @@ app.get('/health', (_req, res) => {
 app.get('/api/status', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   const clientQrVersion = Number(req.query.qrv) || 0;
-  const includeQr = connectionStatus === 'waiting_for_qr' && latestQR && qrVersion !== clientQrVersion;
+  const includeQr =
+    connectionStatus === 'waiting_for_qr' && latestQR && qrVersion !== clientQrVersion;
+
+  // Auto-expire Last Called Contact Status after 5 minutes
+  if (lastCallSummary && Date.now() >= lastCallSummary.expiresAt) {
+    lastCallSummary = null;
+  }
 
   res.json({
     connectionStatus,
@@ -643,8 +1134,16 @@ app.get('/api/status', (req, res) => {
     qrVersion,
     audioReady,
     audioVersion,
+    audioSourceLabel,
     autoAnswerEnabled,
+    incomingMode,
+    customIncomingReady,
+    customIncomingLabel,
+    incomingFollowUpEnabled,
+    outgoingMissedFollowUpEnabled,
     lastIncomingInfo,
+    incomingLog,
+    lastCallSummary,
     campaign: campaignState,
     memory: getMemoryStatsMB(),
   });
@@ -655,14 +1154,180 @@ app.post('/api/toggle-auto-answer', (req, res) => {
   res.json({ ok: true, autoAnswerEnabled });
 });
 
-app.get('/api/audio', (_req, res) => {
+app.post('/api/incoming-settings', async (req, res) => {
+  const mode = req.body.incomingMode === 'custom' ? 'custom' : 'random';
+  const customSource = req.body.customSource === 'upload' ? 'upload' : 'tts';
+  const nextFollowUpIn = Boolean(req.body.incomingFollowUpEnabled);
+  const nextFollowUpOut = Boolean(req.body.outgoingMissedFollowUpEnabled);
+  const nextFollowUpText = String(req.body.followUpText || DEFAULT_FOLLOWUP_TEXT).trim().slice(0, 1000);
+  const nextCustomText = String(req.body.customIncomingText || '').trim();
+  const nextCustomVoice = String(req.body.customIncomingVoice || 'ta-IN-PallaviNeural');
+
+  incomingFollowUpEnabled = nextFollowUpIn;
+  outgoingMissedFollowUpEnabled = nextFollowUpOut;
+  if (nextFollowUpText) followUpText = nextFollowUpText;
+
+  if (mode === 'custom') {
+    if (customSource === 'upload') {
+      if (!customIncomingReady) {
+        return res.status(400).json({ error: 'Upload a custom incoming audio clip first.' });
+      }
+      incomingMode = 'custom';
+      return res.json({ ok: true, incomingMode, customIncomingReady, customIncomingLabel });
+    }
+
+    if (!nextCustomText) {
+      return res.status(400).json({ error: 'Enter a custom incoming greeting text first.' });
+    }
+    if (nextCustomText.length > 2000) {
+      return res.status(400).json({ error: 'Custom incoming greeting must be under 2,000 characters.' });
+    }
+    if (isGeneratingCustomIncoming) {
+      return res.status(429).json({ error: 'Custom incoming audio is already processing.' });
+    }
+
+    isGeneratingCustomIncoming = true;
+    try {
+      await ensureTempDirs();
+      try {
+        await generateEdgeTTSToFile(nextCustomText, nextCustomVoice, CUSTOM_INCOMING_TMP_PATH);
+      } catch {
+        const lang = nextCustomVoice.startsWith('en') ? 'en' : 'ta';
+        await generateGoogleTTSToFile(nextCustomText, lang, CUSTOM_INCOMING_TMP_PATH);
+      }
+      await fs.rename(CUSTOM_INCOMING_TMP_PATH, CUSTOM_INCOMING_PATH);
+      customIncomingText = nextCustomText;
+      customIncomingVoice = nextCustomVoice;
+      customIncomingReady = true;
+      customIncomingLabel = 'Custom TTS Greeting';
+      incomingMode = 'custom';
+      return res.json({ ok: true, incomingMode, customIncomingReady, customIncomingLabel });
+    } catch (err) {
+      await fs.unlink(CUSTOM_INCOMING_TMP_PATH).catch(() => {});
+      return res.status(500).json({ error: `Failed to generate custom greeting: ${err.message}` });
+    } finally {
+      isGeneratingCustomIncoming = false;
+    }
+  } else {
+    incomingMode = 'random';
+    return res.json({ ok: true, incomingMode, customIncomingReady, customIncomingLabel });
+  }
+});
+
+// Zero-RAM Streaming Upload for Custom Incoming Greeting Audio
+app.post('/api/upload-custom-incoming', async (req, res) => {
+  if (isGeneratingCustomIncoming) {
+    return res.status(429).json({ error: 'Custom incoming audio is already processing.' });
+  }
+
+  const { base, ext } = parseUploadFilename(req.headers['x-file-name']);
+  if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+    return res.status(400).json({
+      error: `Unsupported audio format (${ext}). Use MP3, M4A, WAV, OGG, AAC, or WEBM.`,
+    });
+  }
+
+  isGeneratingCustomIncoming = true;
+  const rawUploadPath = path.join(TMP_BASE, `raw_in_${Date.now()}${ext}`);
+
+  try {
+    await ensureTempDirs();
+    const originalBytes = await streamRequestToFile(req, rawUploadPath, MAX_UPLOAD_BYTES);
+    const { compressed } = await compressAudioForVoIP(rawUploadPath, CUSTOM_INCOMING_TMP_PATH, ext);
+    await fs.rename(CUSTOM_INCOMING_TMP_PATH, CUSTOM_INCOMING_PATH);
+
+    const finalStat = await fs.stat(CUSTOM_INCOMING_PATH);
+    customIncomingReady = true;
+    incomingMode = 'custom';
+    customIncomingLabel = `Custom Audio (${base})`;
+
+    return res.json({
+      ok: true,
+      filename: base,
+      originalSize: formatBytes(originalBytes),
+      finalSize: formatBytes(finalStat.size),
+      compressed,
+      customIncomingLabel,
+    });
+  } catch (err) {
+    console.error('[Custom Incoming Upload Error]', err?.message || err);
+    await fs.unlink(CUSTOM_INCOMING_TMP_PATH).catch(() => {});
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Upload failed.' });
+  } finally {
+    await fs.unlink(rawUploadPath).catch(() => {});
+    isGeneratingCustomIncoming = false;
+  }
+});
+
+// Zero-RAM Streaming Upload for Outgoing Call Audio (Streams straight to /tmp -> compresses via ffmpeg)
+app.post('/api/upload-audio', async (req, res) => {
+  if (campaignState.running) {
+    return res.status(400).json({ error: 'Cannot upload audio while calls are running.' });
+  }
+  if (isGeneratingAudio) {
+    return res.status(429).json({ error: 'Audio processing is already in progress.' });
+  }
+
+  const { base, ext } = parseUploadFilename(req.headers['x-file-name']);
+  if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+    return res.status(400).json({
+      error: `Unsupported audio format (${ext}). Use MP3, M4A, WAV, OGG, AAC, or WEBM.`,
+    });
+  }
+
+  isGeneratingAudio = true;
+  const rawUploadPath = path.join(TMP_BASE, `raw_out_${Date.now()}${ext}`);
+
+  try {
+    await ensureTempDirs();
+    const originalBytes = await streamRequestToFile(req, rawUploadPath, MAX_UPLOAD_BYTES);
+    const { compressed } = await compressAudioForVoIP(rawUploadPath, AUDIO_TMP_PATH, ext);
+    await fs.rename(AUDIO_TMP_PATH, AUDIO_PATH);
+
+    const finalStat = await fs.stat(AUDIO_PATH);
+    audioReady = true;
+    audioVersion = Date.now();
+    audioSourceLabel = compressed
+      ? `Uploaded: ${base} (${formatBytes(originalBytes)} → ${formatBytes(finalStat.size)})`
+      : `Uploaded: ${base} (${formatBytes(finalStat.size)})`;
+
+    return res.json({
+      ok: true,
+      audioUrl: `/api/audio?v=${audioVersion}`,
+      audioSourceLabel,
+      originalSize: formatBytes(originalBytes),
+      finalSize: formatBytes(finalStat.size),
+      compressed,
+    });
+  } catch (err) {
+    console.error('[Outgoing Audio Upload Error]', err?.message || err);
+    await fs.unlink(AUDIO_TMP_PATH).catch(() => {});
+    return res.status(err.statusCode || 500).json({ error: err.message || 'Upload failed.' });
+  } finally {
+    await fs.unlink(rawUploadPath).catch(() => {});
+    isGeneratingAudio = false;
+  }
+});
+
+app.get('/api/audio', async (_req, res) => {
   if (!audioReady) return res.status(404).send('No audio generated yet.');
+  try {
+    await fs.access(AUDIO_PATH);
+  } catch {
+    audioReady = false;
+    return res.status(404).send('Audio file expired. Please regenerate or upload again.');
+  }
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Cache-Control', 'no-store');
-  res.sendFile(AUDIO_PATH);
+  res.sendFile(AUDIO_PATH, (err) => {
+    if (err && !res.headersSent) {
+      res.status(500).send('Unable to stream audio.');
+    }
+  });
 });
 
 app.post('/api/logout', async (_req, res) => {
+  isLoggingOut = true;
   cancelActiveCampaign();
   try {
     await sock?.logout();
@@ -674,7 +1339,10 @@ app.post('/api/logout', async (_req, res) => {
   qrVersion = 0;
   reconnectAttempts = 0;
   res.json({ ok: true });
-  setTimeout(() => startWhatsApp(), 1500);
+  setTimeout(() => {
+    isLoggingOut = false;
+    startWhatsApp();
+  }, 1500);
 });
 
 app.post('/api/generate-audio', async (req, res) => {
@@ -709,10 +1377,12 @@ app.post('/api/generate-audio', async (req, res) => {
     }
 
     await fs.rename(AUDIO_TMP_PATH, AUDIO_PATH);
+    const stat = await fs.stat(AUDIO_PATH);
     audioReady = true;
     audioVersion = Date.now();
+    audioSourceLabel = `TTS Ready (${engine === 'google' ? 'Google' : 'Edge'}, ${formatBytes(stat.size)})`;
 
-    res.json({ ok: true, audioUrl: `/api/audio?v=${audioVersion}` });
+    res.json({ ok: true, audioUrl: `/api/audio?v=${audioVersion}`, audioSourceLabel });
   } catch (err) {
     console.error('[TTS Error]', err?.message || err);
     await fs.unlink(AUDIO_TMP_PATH).catch(() => {});
@@ -727,60 +1397,90 @@ app.post('/api/start-calls', async (req, res) => {
     return res.status(400).json({ error: 'WhatsApp is not connected.' });
   }
   if (!audioReady) {
-    return res.status(400).json({ error: 'Generate and preview your audio first.' });
+    return res.status(400).json({ error: 'Generate or upload your audio first.' });
   }
   if (campaignState.running) {
     return res.status(400).json({ error: 'A call sequence is already running.' });
   }
 
-  const rawPhone = String(req.body.phone || '').replace(/\D/g, '');
+  const phoneNumbers = normalizePhoneNumbers(req.body.phone);
   const repeatCount = Math.max(1, Math.min(100, parseInt(req.body.repeatCount, 10) || 1));
   const delayValue = Math.max(0, parseFloat(req.body.delayValue) || 0);
   const delayUnit = req.body.delayUnit || 'seconds';
 
-  if (rawPhone.length < 10) {
-    return res.status(400).json({ error: 'Enter a valid 10-digit phone number.' });
+  if (phoneNumbers.length === 0) {
+    return res.status(400).json({ error: 'Enter at least one valid 10-digit phone number.' });
   }
 
   const unitMs =
     delayUnit === 'hours' ? 3_600_000 : delayUnit === 'minutes' ? 60_000 : 1_000;
   const delayMs = Math.max(3000, Math.round(delayValue * unitMs));
 
-  const fullNumber = rawPhone.startsWith('91') ? rawPhone : `91${rawPhone}`;
-  const jid = `${fullNumber}@s.whatsapp.net`;
+  // Build full call sequence (supports both single-number repeat and multi-number queue)
+  const callQueue = [];
+  for (let r = 0; r < repeatCount; r++) {
+    for (const num of phoneNumbers) {
+      callQueue.push(num);
+    }
+  }
+
+  const totalCalls = callQueue.length;
 
   campaignState = {
     running: true,
     cancelled: false,
     currentCall: 0,
-    totalCalls: repeatCount,
+    totalCalls,
     nextCallAt: null,
     statusText: 'Initializing call sequence...',
   };
 
-  res.json({ ok: true });
+  res.json({ ok: true, totalCalls, uniqueNumbers: phoneNumbers.length });
 
   try {
-    for (let i = 1; i <= repeatCount; i++) {
+    for (let i = 0; i < totalCalls; i++) {
       if (campaignState.cancelled || isShuttingDown) break;
 
-      campaignState.currentCall = i;
+      if (connectionStatus !== 'connected') {
+        campaignState.statusText = `Paused/Stopped: WhatsApp disconnected before call ${i + 1} of ${totalCalls}.`;
+        break;
+      }
+
+      const fullNumber = callQueue[i];
+      const jid = `${fullNumber}@s.whatsapp.net`;
+
+      campaignState.currentCall = i + 1;
       campaignState.nextCallAt = null;
-      campaignState.statusText = `Dialing call ${i} of ${repeatCount} (+${fullNumber})...`;
+      campaignState.statusText = `Dialing call ${i + 1} of ${totalCalls} (+${fullNumber})...`;
 
-      await placeSingleCall(jid, AUDIO_PATH);
+      const result = await placeSingleCall(jid, AUDIO_PATH);
 
-      if (i < repeatCount && !campaignState.cancelled && !isShuttingDown) {
+      // Update the 5-minute Last Called Contact Status (overwrites previous contact)
+      recordLastCallSummary(fullNumber, result);
+
+      // Optional WhatsApp text follow-up for unanswered outgoing calls
+      if (
+        outgoingMissedFollowUpEnabled &&
+        !result.answered &&
+        result.reason !== 'cancelled' &&
+        connectionStatus === 'connected'
+      ) {
+        await sendFollowUpMessage(jid, followUpText);
+      }
+
+      if (i + 1 < totalCalls && !campaignState.cancelled && !isShuttingDown) {
         campaignState.nextCallAt = Date.now() + delayMs;
-        campaignState.statusText = `Call ${i} ended. Waiting for call ${i + 1} of ${repeatCount}...`;
+        campaignState.statusText = `Call ${i + 1} ended. Waiting for call ${i + 2} of ${totalCalls}...`;
         await cancellableDelay(delayMs);
       }
     }
 
     campaignState.nextCallAt = null;
-    campaignState.statusText = campaignState.cancelled
-      ? 'Cancelled by user.'
-      : `Completed all ${repeatCount} call(s).`;
+    if (campaignState.cancelled) {
+      campaignState.statusText = 'Cancelled by user.';
+    } else if (connectionStatus === 'connected') {
+      campaignState.statusText = `Completed all ${totalCalls} call(s).`;
+    }
   } catch (err) {
     campaignState.statusText = `Error: ${err.message}`;
   } finally {
@@ -796,20 +1496,20 @@ app.post('/api/cancel-calls', (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Pre-allocated Professional Dark Gray Web Dashboard (Zero per-request alloc)
+// Pre-allocated Mobile-App-Style Dark Gray Web Dashboard (Zero per-request alloc)
 // ---------------------------------------------------------------------------
 const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Meena Marketing — WhatsApp Voice</title>
   <style>
     :root {
-      --bg: #111113;
-      --surface: #18181b;
-      --surface-2: #222226;
-      --border: #2e2e34;
+      --bg: #0f0f12;
+      --surface: #18181c;
+      --surface-2: #222228;
+      --border: #2e2e36;
       --text: #f4f4f5;
       --muted: #a1a1aa;
       --green: #16a34a;
@@ -822,24 +1522,24 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       --red-bg: rgba(220, 38, 38, 0.15);
       --red-text: #f87171;
     }
-    * { box-sizing: border-box; }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
     body {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
       background: var(--bg);
       color: var(--text);
       margin: 0;
-      padding: 20px 14px;
+      padding: 16px 12px 32px;
       display: flex;
       justify-content: center;
       min-height: 100vh;
     }
-    .container { width: 100%; max-width: 500px; }
+    .container { width: 100%; max-width: 520px; }
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 22px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+      border-radius: 18px;
+      padding: 20px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
     }
     .header {
       display: flex;
@@ -850,7 +1550,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       border-bottom: 1px solid var(--border);
       gap: 10px;
     }
-    .header h1 { margin: 0; font-size: 1.15rem; font-weight: 600; letter-spacing: -0.01em; }
+    .header h1 { margin: 0; font-size: 1.12rem; font-weight: 650; letter-spacing: -0.015em; }
     .header-actions { display: flex; align-items: center; gap: 8px; }
     .ram-pill {
       font-size: 0.72rem;
@@ -876,17 +1576,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     .badge-ok { background: var(--green-bg); color: var(--green-text); border: 1px solid rgba(74,222,128,0.2); }
     .badge-warn { background: var(--amber-bg); color: var(--amber-text); border: 1px solid rgba(250,204,21,0.2); }
+    .badge-err { background: var(--red-bg); color: var(--red-text); border: 1px solid rgba(248,113,113,0.25); }
+    .badge-muted { background: #27272a; color: var(--muted); border: 1px solid var(--border); }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 
     .toast {
       margin-top: 12px;
       padding: 10px 12px;
-      border-radius: 8px;
+      border-radius: 10px;
       font-size: 0.84rem;
-      border: 1px solid var(--border);
+      border: 1px solid rgba(248, 113, 113, 0.28);
       background: var(--red-bg);
       color: var(--red-text);
-      border-color: rgba(248, 113, 113, 0.28);
     }
     .toast.ok {
       background: var(--green-bg);
@@ -896,18 +1597,126 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     .qr-box { text-align: center; padding: 24px 10px; }
     .qr-box p { color: var(--muted); font-size: 0.9rem; margin: 0 0 16px; }
-    .qr-box img { background: #ffffff; padding: 12px; border-radius: 12px; max-width: 240px; width: 100%; }
+    .qr-box img { background: #ffffff; padding: 12px; border-radius: 14px; max-width: 240px; width: 100%; }
 
     .auto-box {
       margin-top: 14px;
       padding: 12px 14px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
     }
     .auto-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
     .auto-title { font-size: 0.88rem; font-weight: 600; color: var(--text); }
     .auto-sub { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
+
+    details.sub-panel {
+      margin-top: 10px;
+      border-top: 1px solid var(--border);
+      padding-top: 8px;
+    }
+    details.sub-panel summary {
+      font-size: 0.78rem;
+      color: #d4d4d8;
+      cursor: pointer;
+      user-select: none;
+      font-weight: 500;
+    }
+    .mini-log {
+      margin-top: 8px;
+      padding: 8px 10px;
+      background: #141417;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.72rem;
+      color: #a1a1aa;
+      line-height: 1.5;
+      max-height: 110px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+    }
+
+    /* Mobile-App Segmented Control */
+    .segmented {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      background: #141418;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 4px;
+      gap: 4px;
+      margin-top: 8px;
+      margin-bottom: 12px;
+    }
+    .seg-btn {
+      margin: 0;
+      padding: 9px 10px;
+      border-radius: 9px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      background: transparent;
+      color: var(--muted);
+      border: none;
+      transition: background 0.18s, color 0.18s, box-shadow 0.18s;
+    }
+    .seg-btn.active {
+      background: #2b2b33;
+      color: #ffffff;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+    }
+
+    /* Mobile Upload Dropzone */
+    .upload-zone {
+      position: relative;
+      border: 1.5px dashed #3f3f4a;
+      background: #1a1a20;
+      border-radius: 12px;
+      padding: 20px 14px;
+      text-align: center;
+      cursor: pointer;
+      transition: border-color 0.18s, background 0.18s;
+    }
+    .upload-zone:hover, .upload-zone.dragover {
+      border-color: var(--green-text);
+      background: rgba(22, 163, 74, 0.08);
+    }
+    .upload-zone input[type="file"] {
+      position: absolute;
+      inset: 0;
+      opacity: 0;
+      cursor: pointer;
+      width: 100%;
+      height: 100%;
+    }
+    .upload-icon {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 40px;
+      height: 40px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--green-text);
+      font-size: 1.2rem;
+      margin-bottom: 8px;
+    }
+    .upload-title { font-size: 0.9rem; font-weight: 600; color: var(--text); }
+    .upload-sub { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
+    .upload-file-pill {
+      margin-top: 10px;
+      padding: 8px 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-size: 0.8rem;
+      color: #e4e4e7;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+    }
 
     .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex-shrink: 0; }
     .switch input { opacity: 0; width: 0; height: 0; }
@@ -940,46 +1749,59 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .row { display: flex; gap: 10px; }
     .row > * { flex: 1; }
 
+    .preset-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+      margin-bottom: 6px;
+    }
+    .preset-btn {
+      width: auto;
+      margin: 0;
+      padding: 5px 10px;
+      font-size: 0.74rem;
+      font-weight: 500;
+      background: var(--surface-2);
+      color: #d4d4d8;
+      border: 1px solid var(--border);
+      border-radius: 999px;
+    }
+    .preset-btn:hover { background: #2e2e36; color: #fff; }
+
     input[type="text"], input[type="tel"], input[type="number"], textarea, select {
       width: 100%;
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       padding: 10px 12px;
       font-size: 0.94rem;
       font-family: inherit;
       outline: none;
     }
     input:focus, textarea:focus, select:focus { border-color: #52525b; }
-    textarea { min-height: 125px; resize: vertical; line-height: 1.45; }
-
-    .phone-row {
-      display: flex;
-      align-items: center;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      overflow: hidden;
-    }
-    .phone-row:focus-within { border-color: #52525b; }
-    .prefix {
-      padding: 10px 13px;
-      background: #27272a;
-      color: #e4e4e7;
-      font-weight: 600;
-      font-size: 0.94rem;
-      border-right: 1px solid var(--border);
-    }
-    .phone-row input { border: none; background: transparent; }
+    textarea { min-height: 118px; resize: vertical; line-height: 1.45; }
+    textarea.compact { min-height: 68px; font-size: 0.88rem; }
 
     .meta { font-size: 0.76rem; color: var(--muted); text-align: right; margin-top: 4px; }
+
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      font-size: 0.82rem;
+      color: #d4d4d8;
+      cursor: pointer;
+    }
+    .check-row input { width: auto; accent-color: var(--green); }
 
     button {
       width: 100%;
       padding: 11px 14px;
       border: none;
-      border-radius: 8px;
+      border-radius: 10px;
       font-size: 0.94rem;
       font-weight: 600;
       cursor: pointer;
@@ -1004,7 +1826,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       padding: 12px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
     }
     .preview-label { font-size: 0.8rem; color: var(--green-text); font-weight: 600; margin-bottom: 8px; }
     audio { width: 100%; height: 38px; filter: invert(0.9) hue-rotate(180deg); }
@@ -1015,12 +1837,48 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       background: var(--surface-2);
       border: 1px solid var(--border);
       border-left: 3px solid #71717a;
-      border-radius: 8px;
+      border-radius: 10px;
       font-size: 0.88rem;
       color: #e4e4e7;
     }
     .status-box.active { border-left-color: var(--green-text); }
     .countdown { margin-top: 5px; font-weight: 600; color: var(--amber-text); font-size: 0.85rem; }
+
+    .last-call-card {
+      margin-top: 12px;
+      padding: 12px 14px;
+      background: #1c1c21;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    .last-call-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 8px;
+    }
+    .last-call-title {
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      font-weight: 600;
+    }
+    .last-call-ttl {
+      font-size: 0.72rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .last-call-grid {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+    .last-call-phone { font-size: 0.96rem; font-weight: 600; color: var(--text); }
+    .last-call-meta { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
 
     .divider { border: 0; border-top: 1px solid var(--border); margin: 18px 0 4px; }
     .hidden { display: none !important; }
@@ -1064,46 +1922,135 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <span class="slider"></span>
             </label>
           </div>
-        </div>
 
-        <div class="section-title">1. Outgoing Voice &amp; Script</div>
-        <div class="row">
-          <div>
-            <label class="field-label">TTS Engine</label>
-            <select id="engine" onchange="updateVoices()">
-              <option value="edge">Microsoft Edge (Natural)</option>
-              <option value="google">Google TTS</option>
+          <details class="sub-panel">
+            <summary>Incoming Settings, Custom Audio, Follow-Up &amp; Live Log</summary>
+
+            <label class="field-label">Incoming Greeting Mode</label>
+            <select id="incomingModeSelect" onchange="onIncomingModeChange()">
+              <option value="random">10 Random Meena Marketing Tamil Greetings</option>
+              <option value="custom">Custom Incoming Greeting (TTS or Uploaded Audio)</option>
             </select>
-          </div>
-          <div>
-            <label class="field-label">Voice</label>
-            <select id="voice"></select>
-          </div>
+
+            <div id="customIncomingBox" class="hidden">
+              <div class="segmented" style="margin-top:10px;">
+                <button type="button" id="inTabTts" class="seg-btn active" onclick="switchIncomingCustomTab('tts')">Text to Speech</button>
+                <button type="button" id="inTabUpload" class="seg-btn" onclick="switchIncomingCustomTab('upload')">Upload Audio</button>
+              </div>
+
+              <div id="inCustomTtsPane">
+                <label class="field-label">Custom Incoming Voice</label>
+                <select id="customIncomingVoice">
+                  <option value="ta-IN-PallaviNeural">Tamil — Female (Pallavi)</option>
+                  <option value="ta-IN-ValluvarNeural">Tamil — Male (Valluvar)</option>
+                  <option value="en-IN-NeerjaNeural">Indian English — Female (Neerja)</option>
+                  <option value="en-IN-PrabhatNeural">Indian English — Male (Prabhat)</option>
+                </select>
+                <label class="field-label">Custom Greeting Message</label>
+                <textarea id="customIncomingText" class="compact" maxlength="2000" placeholder="Enter your custom Tamil or English auto-answer message..."></textarea>
+              </div>
+
+              <div id="inCustomUploadPane" class="hidden">
+                <div class="upload-zone" id="inUploadZone">
+                  <input type="file" id="inAudioFile" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.webm,.opus" onchange="onInFileSelected(this)" />
+                  <div class="upload-icon">&#9835;</div>
+                  <div class="upload-title">Tap to select incoming greeting audio</div>
+                  <div class="upload-sub">MP3, M4A, WAV, OGG, AAC • Auto-compressed for VoIP (max 15 MB)</div>
+                </div>
+                <div id="inFilePill" class="upload-file-pill hidden">
+                  <span id="inFileName"></span>
+                  <span id="inFileSize" style="color:var(--muted);"></span>
+                </div>
+                <button type="button" id="inUploadBtn" class="btn-secondary" onclick="uploadCustomIncomingAudio()">Upload &amp; Activate Incoming Audio</button>
+              </div>
+            </div>
+
+            <label class="check-row">
+              <input type="checkbox" id="incomingFollowUpCheck" />
+              Auto-send WhatsApp text after incoming call
+            </label>
+            <label class="check-row">
+              <input type="checkbox" id="outgoingMissedFollowUpCheck" />
+              Auto-send WhatsApp text if outgoing call is missed
+            </label>
+
+            <label class="field-label">Follow-Up WhatsApp Text</label>
+            <textarea id="followUpText" class="compact" maxlength="1000">${DEFAULT_FOLLOWUP_TEXT}</textarea>
+
+            <button id="saveIncomingBtn" class="btn-secondary" onclick="saveIncomingSettings()">Save Incoming Settings</button>
+
+            <label class="field-label">Live Incoming Call Log (Last 5 events)</label>
+            <div id="incomingLogBox" class="mini-log">Waiting for incoming call events...</div>
+          </details>
         </div>
 
-        <label class="field-label">Message Text (Up to 15,000 chars)</label>
-        <textarea id="scriptText" maxlength="15000" placeholder="Paste your Tamil or English message here..."></textarea>
-        <div class="meta"><span id="charCount">0</span> / 15,000 characters</div>
+        <!-- Section 1: Outgoing Audio Source (Mobile-App Segmented Switcher) -->
+        <div class="section-title">1. Outgoing Voice &amp; Audio</div>
+        <div class="segmented">
+          <button type="button" id="outTabTts" class="seg-btn active" onclick="switchOutgoingTab('tts')">Text to Speech</button>
+          <button type="button" id="outTabUpload" class="seg-btn" onclick="switchOutgoingTab('upload')">Upload Audio</button>
+        </div>
 
-        <button id="genBtn" class="btn-secondary" onclick="generateAudio()">Generate Audio &amp; Preview</button>
+        <!-- Outgoing TTS Pane -->
+        <div id="outTtsPane">
+          <div class="row">
+            <div>
+              <label class="field-label">TTS Engine</label>
+              <select id="engine" onchange="updateVoices()">
+                <option value="edge">Microsoft Edge (Natural)</option>
+                <option value="google">Google TTS</option>
+              </select>
+            </div>
+            <div>
+              <label class="field-label">Voice</label>
+              <select id="voice"></select>
+            </div>
+          </div>
+
+          <label class="field-label">Quick Presets</label>
+          <div class="preset-row">
+            <button type="button" class="preset-btn" onclick="applyPreset('promo')">Meena Promo (Tamil)</button>
+            <button type="button" class="preset-btn" onclick="applyPreset('callback')">Callback Notice</button>
+            <button type="button" class="preset-btn" onclick="applyPreset('reminder')">Payment / Order Reminder</button>
+          </div>
+
+          <label class="field-label">Message Text (Up to 15,000 chars)</label>
+          <textarea id="scriptText" maxlength="15000" placeholder="Paste your Tamil or English message here..."></textarea>
+          <div class="meta"><span id="charCount">0</span> / 15,000 characters</div>
+
+          <button id="genBtn" class="btn-secondary" onclick="generateAudio()">Generate Audio &amp; Preview</button>
+        </div>
+
+        <!-- Outgoing Upload Audio Pane -->
+        <div id="outUploadPane" class="hidden">
+          <div class="upload-zone" id="outUploadZone">
+            <input type="file" id="outAudioFile" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.webm,.opus" onchange="onOutFileSelected(this)" />
+            <div class="upload-icon">&#127908;</div>
+            <div class="upload-title">Tap to choose an audio file from your phone</div>
+            <div class="upload-sub">MP3, M4A, WAV, OGG, AAC, Voice Recorder • Auto-compressed (max 15 MB)</div>
+          </div>
+          <div id="outFilePill" class="upload-file-pill hidden">
+            <span id="outFileName"></span>
+            <span id="outFileSize" style="color:var(--muted);"></span>
+          </div>
+          <button id="uploadOutBtn" class="btn-secondary" onclick="uploadOutgoingAudio()">Upload, Compress &amp; Preview</button>
+        </div>
 
         <div id="previewBox" class="preview-box hidden">
-          <div class="preview-label">Audio Ready — Preview before calling</div>
+          <div id="previewLabel" class="preview-label">Audio Ready — Preview before calling</div>
           <audio id="audioPlayer" controls></audio>
         </div>
 
         <hr class="divider" />
 
         <div class="section-title">2. Outgoing Call Settings</div>
-        <label class="field-label">Phone Number</label>
-        <div class="phone-row">
-          <span class="prefix">+91</span>
-          <input id="phone" type="tel" placeholder="9876543210" maxlength="10" />
-        </div>
+        <label class="field-label">Phone Number(s) — +91 auto-added for 10-digit numbers</label>
+        <textarea id="phone" class="compact" placeholder="9876543210&#10;Or paste multiple numbers (one per line or comma separated)"></textarea>
+        <div class="meta"><span id="phoneCount">0</span> valid number(s) detected</div>
 
         <div class="row">
           <div>
-            <label class="field-label">Number of Calls</label>
+            <label class="field-label">Repeat Per Number</label>
             <input id="repeatCount" type="number" min="1" max="100" value="1" />
           </div>
           <div>
@@ -1126,6 +2073,19 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           <div id="statusText">Idle</div>
           <div id="countdownText" class="countdown hidden"></div>
         </div>
+
+        <!-- 5-Minute Auto-Expiring Last Called Contact Status Card -->
+        <div id="lastCallCard" class="last-call-card hidden">
+          <div class="last-call-top">
+            <span class="last-call-title">Last Called Contact</span>
+            <span id="lastCallTtl" class="last-call-ttl"></span>
+          </div>
+          <div class="last-call-grid">
+            <span id="lastCallPhone" class="last-call-phone"></span>
+            <span id="lastCallBadge" class="badge badge-ok"></span>
+          </div>
+          <div id="lastCallMeta" class="last-call-meta"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -1142,11 +2102,28 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       { value: 'en', label: 'English (Default)' },
     ];
 
+    const SCRIPT_PRESETS = {
+      promo: 'வணக்கம்! இது மீனா மார்க்கெட்டிங். உங்களை தொடர்பு கொண்டதில் மிக்க மகிழ்ச்சி. சிறந்த தரம் மற்றும் நியாயமான விலையில் உங்களுக்குத் தேவையான அனைத்துப் பொருட்களையும் எங்களிடம் நீங்கள் நம்பிக்கையுடன் வாங்கலாம். எங்கள் வாடிக்கையாளர்களுக்கு எப்போதும் சிறப்புச் சலுகைகளும், உடனடி சேவையும் வழங்கப்பட்டு வருகின்றன. கூடுதல் விவரங்களுக்கும், உங்கள் ஆர்டர்களைப் பதிவு செய்வதற்கும் இந்த எண்ணை வாட்ஸ்அப்பில் தொடர்பு கொள்ளவும். மீனா மார்க்கெட்டிங்கிற்கு ஆதரவு அளிப்பதற்கு மிக்க நன்றி!',
+      callback: 'வணக்கம். இது மீனா மார்க்கெட்டிங். உங்கள் அழைப்பிற்கு மிக்க நன்றி. எங்களது பிரதிநிதி உங்களிடம் பேசுவதற்காக தொடர்பு கொள்கிறார். கூடுதல் விவரங்களுக்கு இந்த எண்ணில் எங்களை வாட்ஸ்அப்பில் தொடர்பு கொள்ளவும். நன்றி!',
+      reminder: 'வணக்கம். இது மீனா மார்க்கெட்டிங். உங்கள் ஆர்டர் மற்றும் கணக்கு விவரங்களை நினைவூட்டுவதற்காக இந்த அழைப்பு மேற்கொள்ளப்படுகிறது. ஏதேனும் சந்தேகங்கள் அல்லது விவரங்களுக்கு எங்களது அலுவலக எண்ணை தொடர்பு கொள்ளவும். மிக்க நன்றி!',
+    };
+
+    let outgoingMode = 'tts'; // 'tts' | 'upload'
+    let incomingCustomMode = 'tts'; // 'tts' | 'upload'
     let nextCallTimestamp = null;
     let lastAudioVersion = 0;
     let lastQrVersion = 0;
+    let lastCallExpiresAt = null;
+    let toggleLockUntil = 0;
     let pollTimer = null;
     let toastTimer = null;
+
+    function formatSize(bytes) {
+      if (!bytes) return '0 B';
+      if (bytes < 1024) return bytes + ' B';
+      if (bytes < 1048576) return (bytes / 1024).toFixed(1) + ' KB';
+      return (bytes / 1048576).toFixed(2) + ' MB';
+    }
 
     function showToast(msg, isOk = false) {
       const box = document.getElementById('toastBox');
@@ -1154,6 +2131,46 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       box.className = 'toast' + (isOk ? ' ok' : '');
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => box.classList.add('hidden'), 5000);
+    }
+
+    function switchOutgoingTab(mode) {
+      outgoingMode = mode;
+      document.getElementById('outTabTts').classList.toggle('active', mode === 'tts');
+      document.getElementById('outTabUpload').classList.toggle('active', mode === 'upload');
+      document.getElementById('outTtsPane').classList.toggle('hidden', mode !== 'tts');
+      document.getElementById('outUploadPane').classList.toggle('hidden', mode !== 'upload');
+    }
+
+    function switchIncomingCustomTab(mode) {
+      incomingCustomMode = mode;
+      document.getElementById('inTabTts').classList.toggle('active', mode === 'tts');
+      document.getElementById('inTabUpload').classList.toggle('active', mode === 'upload');
+      document.getElementById('inCustomTtsPane').classList.toggle('hidden', mode !== 'tts');
+      document.getElementById('inCustomUploadPane').classList.toggle('hidden', mode !== 'upload');
+    }
+
+    function onOutFileSelected(input) {
+      const file = input.files && input.files[0];
+      const pill = document.getElementById('outFilePill');
+      if (!file) {
+        pill.classList.add('hidden');
+        return;
+      }
+      document.getElementById('outFileName').textContent = file.name;
+      document.getElementById('outFileSize').textContent = formatSize(file.size);
+      pill.classList.remove('hidden');
+    }
+
+    function onInFileSelected(input) {
+      const file = input.files && input.files[0];
+      const pill = document.getElementById('inFilePill');
+      if (!file) {
+        pill.classList.add('hidden');
+        return;
+      }
+      document.getElementById('inFileName').textContent = file.name;
+      document.getElementById('inFileSize').textContent = formatSize(file.size);
+      pill.classList.remove('hidden');
     }
 
     function updateVoices() {
@@ -1164,17 +2181,152 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     updateVoices();
 
+    function applyPreset(key) {
+      const text = SCRIPT_PRESETS[key];
+      if (!text) return;
+      const el = document.getElementById('scriptText');
+      el.value = text;
+      document.getElementById('charCount').textContent = text.length;
+    }
+
+    function onIncomingModeChange() {
+      const mode = document.getElementById('incomingModeSelect').value;
+      document.getElementById('customIncomingBox').classList.toggle('hidden', mode !== 'custom');
+    }
+
+    function countValidPhones(raw) {
+      const tokens = String(raw || '').split(/[\\n,;]+/).map(s => s.trim()).filter(Boolean);
+      const set = new Set();
+      for (const t of tokens) {
+        let d = t.replace(/\\D/g, '');
+        if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+        if (d.length === 10) set.add('91' + d);
+        else if (d.length >= 11 && d.length <= 15) set.add(d);
+      }
+      return set.size;
+    }
+
     document.getElementById('scriptText').addEventListener('input', (e) => {
       document.getElementById('charCount').textContent = e.target.value.length;
     });
 
+    document.getElementById('phone').addEventListener('input', (e) => {
+      document.getElementById('phoneCount').textContent = countValidPhones(e.target.value);
+    });
+
     async function toggleAutoAnswer() {
+      toggleLockUntil = Date.now() + 2500;
       const enabled = document.getElementById('autoAnswerToggle').checked;
       await fetch('/api/toggle-auto-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       });
+    }
+
+    async function uploadOutgoingAudio() {
+      const input = document.getElementById('outAudioFile');
+      const file = input.files && input.files[0];
+      if (!file) return showToast('Please tap to select an audio file first.');
+      if (file.size > 15 * 1024 * 1024) return showToast('File exceeds 15 MB limit.');
+
+      const btn = document.getElementById('uploadOutBtn');
+      btn.disabled = true;
+      btn.textContent = 'Streaming & Compressing...';
+
+      try {
+        const res = await fetch('/api/upload-audio', {
+          method: 'POST',
+          headers: {
+            'Content-Type': file.type || 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(file.name),
+          },
+          body: file,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed');
+
+        const player = document.getElementById('audioPlayer');
+        player.src = data.audioUrl;
+        player.load();
+        document.getElementById('previewLabel').textContent = data.audioSourceLabel;
+        document.getElementById('previewBox').classList.remove('hidden');
+        showToast(
+          data.compressed
+            ? \`Audio ready! Compressed \${data.originalSize} → \${data.finalSize}\`
+            : \`Audio uploaded (\${data.finalSize}) and ready.\`,
+          true
+        );
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Upload, Compress & Preview';
+      }
+    }
+
+    async function uploadCustomIncomingAudio() {
+      const input = document.getElementById('inAudioFile');
+      const file = input.files && input.files[0];
+      if (!file) return showToast('Please select an incoming greeting audio file first.');
+      if (file.size > 15 * 1024 * 1024) return showToast('File exceeds 15 MB limit.');
+
+      const btn = document.getElementById('inUploadBtn');
+      btn.disabled = true;
+      btn.textContent = 'Streaming & Compressing...';
+
+      try {
+        const res = await fetch('/api/upload-custom-incoming', {
+          method: 'POST',
+          headers: {
+            'Content-Type': file.type || 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(file.name),
+          },
+          body: file,
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Upload failed');
+        showToast(
+          data.compressed
+            ? \`Incoming audio active! (\${data.originalSize} → \${data.finalSize})\`
+            : \`Incoming audio active (\${data.finalSize}).\`,
+          true
+        );
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Upload & Activate Incoming Audio';
+      }
+    }
+
+    async function saveIncomingSettings() {
+      const btn = document.getElementById('saveIncomingBtn');
+      btn.disabled = true;
+      btn.textContent = 'Saving...';
+      try {
+        const res = await fetch('/api/incoming-settings', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            incomingMode: document.getElementById('incomingModeSelect').value,
+            customSource: incomingCustomMode,
+            customIncomingVoice: document.getElementById('customIncomingVoice').value,
+            customIncomingText: document.getElementById('customIncomingText').value,
+            incomingFollowUpEnabled: document.getElementById('incomingFollowUpCheck').checked,
+            outgoingMissedFollowUpEnabled: document.getElementById('outgoingMissedFollowUpCheck').checked,
+            followUpText: document.getElementById('followUpText').value,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Could not save settings');
+        showToast('Incoming & follow-up settings saved.', true);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Save Incoming Settings';
+      }
     }
 
     async function generateAudio() {
@@ -1199,6 +2351,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         const player = document.getElementById('audioPlayer');
         player.src = data.audioUrl;
         player.load();
+        document.getElementById('previewLabel').textContent = data.audioSourceLabel || 'Audio Ready — Preview before calling';
         document.getElementById('previewBox').classList.remove('hidden');
         showToast('Audio generated and ready to preview.', true);
       } catch (err) {
@@ -1234,27 +2387,43 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (!confirm('Disconnect WhatsApp and generate a new QR code?')) return;
       await fetch('/api/logout', { method: 'POST' });
       lastQrVersion = 0;
+      document.getElementById('qrImg').classList.add('hidden');
+      document.getElementById('qrMsg').textContent = 'Waiting for WhatsApp QR code...';
       pollStatus();
     }
 
-    function updateCountdown() {
+    function updateTimers() {
       const el = document.getElementById('countdownText');
       if (!nextCallTimestamp) {
         el.classList.add('hidden');
-        return;
+      } else {
+        const diff = Math.max(0, Math.floor((nextCallTimestamp - Date.now()) / 1000));
+        const h = Math.floor(diff / 3600);
+        const m = Math.floor((diff % 3600) / 60);
+        const s = diff % 60;
+        const parts = [];
+        if (h > 0) parts.push(h + 'h');
+        if (m > 0 || h > 0) parts.push(m + 'm');
+        parts.push(s + 's');
+        el.textContent = 'Next call in: ' + parts.join(' ');
+        el.classList.remove('hidden');
       }
-      const diff = Math.max(0, Math.floor((nextCallTimestamp - Date.now()) / 1000));
-      const h = Math.floor(diff / 3600);
-      const m = Math.floor((diff % 3600) / 60);
-      const s = diff % 60;
-      const parts = [];
-      if (h > 0) parts.push(h + 'h');
-      if (m > 0 || h > 0) parts.push(m + 'm');
-      parts.push(s + 's');
-      el.textContent = 'Next call in: ' + parts.join(' ');
-      el.classList.remove('hidden');
+
+      const card = document.getElementById('lastCallCard');
+      const ttlEl = document.getElementById('lastCallTtl');
+      if (lastCallExpiresAt) {
+        const rem = Math.floor((lastCallExpiresAt - Date.now()) / 1000);
+        if (rem <= 0) {
+          lastCallExpiresAt = null;
+          card.classList.add('hidden');
+        } else {
+          const m = Math.floor(rem / 60);
+          const s = rem % 60;
+          ttlEl.textContent = \`Clears in \${m}m \${String(s).padStart(2, '0')}s\`;
+        }
+      }
     }
-    setInterval(updateCountdown, 1000);
+    setInterval(updateTimers, 1000);
 
     function scheduleNextPoll(isActive) {
       if (pollTimer) clearTimeout(pollTimer);
@@ -1284,21 +2453,35 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (!connected) {
           isActive = true;
           document.getElementById('connBadge').textContent = data.connectionStatus.replace(/_/g, ' ');
-          if (data.qr) {
-            lastQrVersion = data.qrVersion || Date.now();
-            document.getElementById('qrImg').src = data.qr;
-            document.getElementById('qrImg').classList.remove('hidden');
-            document.getElementById('qrMsg').textContent = 'Open WhatsApp → Linked Devices → Link a Device';
+          if (data.connectionStatus === 'waiting_for_qr') {
+            if (data.qr) {
+              lastQrVersion = data.qrVersion || Date.now();
+              document.getElementById('qrImg').src = data.qr;
+              document.getElementById('qrImg').classList.remove('hidden');
+              document.getElementById('qrMsg').textContent = 'Open WhatsApp → Linked Devices → Link a Device';
+            }
+          } else {
+            lastQrVersion = 0;
+            document.getElementById('qrImg').classList.add('hidden');
+            document.getElementById('qrMsg').textContent = 'Waiting for WhatsApp QR code...';
           }
         }
 
-        document.getElementById('autoAnswerToggle').checked = data.autoAnswerEnabled;
+        if (Date.now() > toggleLockUntil) {
+          document.getElementById('autoAnswerToggle').checked = data.autoAnswerEnabled;
+        }
         document.getElementById('lastIncomingText').textContent = data.lastIncomingInfo;
+
+        const logBox = document.getElementById('incomingLogBox');
+        if (Array.isArray(data.incomingLog) && data.incomingLog.length > 0) {
+          logBox.textContent = data.incomingLog.join('\\n');
+        }
 
         if (data.audioReady && data.audioVersion !== lastAudioVersion) {
           lastAudioVersion = data.audioVersion;
           const player = document.getElementById('audioPlayer');
           player.src = '/api/audio?v=' + data.audioVersion;
+          document.getElementById('previewLabel').textContent = data.audioSourceLabel || 'Audio Ready — Preview before calling';
           document.getElementById('previewBox').classList.remove('hidden');
         }
 
@@ -1313,8 +2496,29 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         callBtn.textContent = running ? 'Currently Calling...' : 'Start Calling';
 
         document.getElementById('genBtn').disabled = running;
+        document.getElementById('uploadOutBtn').disabled = running;
         document.getElementById('cancelBtn').classList.toggle('hidden', !running);
-        updateCountdown();
+
+        // Render 5-minute Last Called Contact Status Card
+        const lc = data.lastCallSummary;
+        const lcCard = document.getElementById('lastCallCard');
+        if (lc && lc.expiresAt > Date.now()) {
+          lastCallExpiresAt = lc.expiresAt;
+          document.getElementById('lastCallPhone').textContent = lc.phone;
+          const badge = document.getElementById('lastCallBadge');
+          badge.className = 'badge badge-' + (lc.statusType || 'muted');
+          badge.innerHTML = '<span class="dot"></span>' + lc.statusLabel;
+          const listenText = lc.answered
+            ? \`Listened: \${lc.listenedSec}s\`
+            : 'Listened: 0s';
+          document.getElementById('lastCallMeta').textContent = \`\${listenText} • \${lc.timestamp} IST\`;
+          lcCard.classList.remove('hidden');
+        } else {
+          lastCallExpiresAt = null;
+          lcCard.classList.add('hidden');
+        }
+
+        updateTimers();
       } catch {}
       scheduleNextPoll(isActive);
     }
@@ -1359,6 +2563,8 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 
 (async () => {
   await ensureTempDirs();
+  // Pre-warm 2 Tamil incoming greetings in the background without delaying server startup
+  prewarmIncomingCache();
   server = app.listen(PORT, HOST, () => {
     console.log(`Meena Marketing Voice running on http://${HOST}:${PORT}`);
     startWhatsApp();
