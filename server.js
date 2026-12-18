@@ -1,6 +1,10 @@
+```javascript
 import dns from 'node:dns';
 import fs from 'node:fs/promises';
+import { createWriteStream } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import express from 'express';
 import QRCode from 'qrcode';
 import * as googleTTS from 'google-tts-api';
@@ -14,10 +18,10 @@ import {
   createCallManager,
 } from 'baileys-voip';
 
-// Prevent IPv6 WebSocket timeouts on cloud VMs
+// Prevent IPv6 WebSocket timeouts on cloud VMs (Render / Docker)
 dns.setDefaultResultOrder('ipv4first');
 
-// Prevent unhandled WebRTC / network errors from crashing PM2
+// Global safety guards to prevent unhandled WebRTC / socket errors from crashing the container
 process.on('unhandledRejection', (err) => {
   console.error('[Unhandled Rejection]', err?.message || err);
 });
@@ -25,12 +29,34 @@ process.on('uncaughtException', (err) => {
   console.error('[Uncaught Exception]', err?.message || err);
 });
 
-const app = express();
-app.use(express.json({ limit: '5mb' }));
+// ---------------------------------------------------------------------------
+// Configuration (Render Free Tier 512 MB RAM Tuned)
+// ---------------------------------------------------------------------------
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+const AUTH_DIR = path.resolve(process.env.AUTH_DIR || './auth_info');
+const TMP_BASE = path.join(os.tmpdir(), 'meena-voice');
+const AUDIO_PATH = path.join(TMP_BASE, 'tts_output.mp3');
+const AUDIO_TMP_PATH = path.join(TMP_BASE, 'tts_output.tmp.mp3');
+const INCOMING_CACHE_DIR = path.join(TMP_BASE, 'incoming_cache');
 
-const PORT = process.env.PORT || 3000;
-const AUTH_DIR = path.resolve('./auth_info');
-const AUDIO_PATH = path.resolve('./tts_output.mp3');
+const MAX_TTS_CHARS = 15_000;
+const MAX_CONCURRENT_INCOMING = 1; // Prevent parallel WebRTC/ffmpeg decoding OOM on 512 MB RAM
+const RECONNECT_BASE_MS = 3_000;
+const RECONNECT_MAX_MS = 30_000;
+const DASHBOARD_PASSWORD = (process.env.DASHBOARD_PASSWORD || '').trim();
+
+// Lightweight silent Pino-compatible logger for Baileys (prevents log-buffer RAM bloat)
+const silentLogger = {
+  level: 'silent',
+  fatal: () => {},
+  error: () => {},
+  warn: () => {},
+  info: () => {},
+  debug: () => {},
+  trace: () => {},
+  child: () => silentLogger,
+};
 
 // 10 Random Tamil Auto-Reply Messages for Meena Marketing
 const INCOMING_TAMIL_MESSAGES = [
@@ -52,15 +78,23 @@ const INCOMING_TAMIL_VOICES = [
   { engine: 'edge', voice: 'ta-IN-ValluvarNeural', label: 'Tamil Male (Valluvar)' },
 ];
 
+// ---------------------------------------------------------------------------
+// Runtime State
+// ---------------------------------------------------------------------------
 let sock = null;
 let calls = null;
 let latestQR = null;
+let qrVersion = 0;
 let connectionStatus = 'connecting'; // connecting | waiting_for_qr | connected | disconnected
 let isStartingWA = false;
+let isShuttingDown = false;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
 
 // Incoming Auto-Answer State
 let autoAnswerEnabled = true;
 let lastIncomingInfo = 'No incoming calls answered yet.';
+let activeIncomingCalls = 0;
 
 // Active runtime handles for outgoing call instant cancellation
 let activeCall = null;
@@ -70,6 +104,7 @@ let activeDelayTimer = null;
 
 let audioReady = false;
 let audioVersion = 0;
+let isGeneratingAudio = false;
 
 let campaignState = {
   running: false,
@@ -79,6 +114,56 @@ let campaignState = {
   nextCallAt: null,
   statusText: 'Idle — ready to generate audio and call.',
 };
+
+// ---------------------------------------------------------------------------
+// Express App & Optional Security Middleware
+// ---------------------------------------------------------------------------
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', 1);
+app.use(express.json({ limit: '256kb' }));
+
+// Optional HTTP Basic Auth when DASHBOARD_PASSWORD env var is set on Render
+if (DASHBOARD_PASSWORD) {
+  app.use((req, res, next) => {
+    if (req.path === '/health') return next();
+    const header = req.headers.authorization || '';
+    if (header.startsWith('Basic ')) {
+      const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
+      const sepIdx = decoded.indexOf(':');
+      const provided = sepIdx >= 0 ? decoded.slice(sepIdx + 1) : '';
+      const expectedBuf = Buffer.from(DASHBOARD_PASSWORD);
+      const providedBuf = Buffer.from(provided);
+      if (
+        expectedBuf.length === providedBuf.length &&
+        crypto.timingSafeEqual(expectedBuf, providedBuf)
+      ) {
+        return next();
+      }
+    }
+    res.setHeader('WWW-Authenticate', 'Basic realm="Meena Marketing Voice"');
+    return res.status(401).send('Authentication required.');
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Utility Helpers
+// ---------------------------------------------------------------------------
+async function ensureTempDirs() {
+  await fs.mkdir(TMP_BASE, { recursive: true });
+  await fs.mkdir(INCOMING_CACHE_DIR, { recursive: true });
+  await fs.unlink(AUDIO_TMP_PATH).catch(() => {});
+}
+
+function getMemoryStatsMB() {
+  const mem = process.memoryUsage();
+  return {
+    rssMB: Math.round(mem.rss / 1048576),
+    heapUsedMB: Math.round(mem.heapUsed / 1048576),
+    heapTotalMB: Math.round(mem.heapTotal / 1048576),
+    limitMB: 512,
+  };
+}
 
 // 1. Escape XML special chars so Edge TTS SSML never breaks
 function escapeXml(str) {
@@ -90,7 +175,7 @@ function escapeXml(str) {
     .replace(/'/g, '&apos;');
 }
 
-// 2. Split long text (any length) cleanly on sentence/space boundaries
+// 2. Split long text cleanly on sentence/space boundaries
 function splitText(text, maxLen = 800) {
   const chunks = [];
   let remaining = text.replace(/\s+/g, ' ').trim();
@@ -109,82 +194,158 @@ function splitText(text, maxLen = 800) {
   return chunks;
 }
 
-// 3. Generate MP3 via Microsoft Edge Neural TTS
-async function generateEdgeTTS(text, voice) {
+// 3. Stream MP3 directly to disk via Microsoft Edge Neural TTS (low RAM footprint)
+async function generateEdgeTTSToFile(text, voice, outPath) {
   const chunks = splitText(text, 800);
-  const buffers = [];
+  const fileStream = createWriteStream(outPath);
+  let totalBytes = 0;
 
-  for (const chunk of chunks) {
-    const safeChunk = escapeXml(chunk);
-    const tts = new MsEdgeTTS({
-      connectionTimeoutMs: 15000,
-      synthesisTimeoutMs: 60000,
-    });
-    await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
-    const { audioStream } = tts.toStream(safeChunk);
+  try {
+    for (const chunk of chunks) {
+      const safeChunk = escapeXml(chunk);
+      const tts = new MsEdgeTTS({
+        connectionTimeoutMs: 15_000,
+        synthesisTimeoutMs: 45_000,
+      });
+      await tts.setMetadata(voice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+      const { audioStream } = tts.toStream(safeChunk);
 
-    const chunkBuf = await new Promise((resolve, reject) => {
-      const parts = [];
-      audioStream.on('data', (d) => parts.push(Buffer.isBuffer(d) ? d : Buffer.from(d)));
-      audioStream.on('end', () => resolve(Buffer.concat(parts)));
-      audioStream.on('error', reject);
+      await new Promise((resolve, reject) => {
+        audioStream.on('data', (d) => {
+          const buf = Buffer.isBuffer(d) ? d : Buffer.from(d);
+          totalBytes += buf.length;
+          if (!fileStream.write(buf)) {
+            audioStream.pause();
+            fileStream.once('drain', () => audioStream.resume());
+          }
+        });
+        audioStream.on('end', resolve);
+        audioStream.on('error', reject);
+      });
+    }
+
+    await new Promise((resolve, reject) => {
+      fileStream.end((err) => (err ? reject(err) : resolve()));
     });
-    buffers.push(chunkBuf);
+
+    if (totalBytes < 100) {
+      throw new Error('Edge TTS returned empty audio.');
+    }
+  } catch (err) {
+    fileStream.destroy();
+    await fs.unlink(outPath).catch(() => {});
+    throw err;
   }
-
-  return Buffer.concat(buffers);
 }
 
-// 4. Generate MP3 via Google TTS
-async function generateGoogleTTS(text, lang) {
+// 4. Write MP3 directly to disk via Google TTS (low RAM footprint)
+async function generateGoogleTTSToFile(text, lang, outPath) {
   const results = await googleTTS.getAllAudioBase64(text, {
     lang,
     slow: false,
     host: 'https://translate.google.com',
-    timeout: 15000,
+    timeout: 15_000,
   });
-  return Buffer.concat(results.map((r) => Buffer.from(r.base64, 'base64')));
+
+  const fileStream = createWriteStream(outPath);
+  let totalBytes = 0;
+
+  try {
+    for (const r of results) {
+      const buf = Buffer.from(r.base64, 'base64');
+      totalBytes += buf.length;
+      if (!fileStream.write(buf)) {
+        await new Promise((resolve) => fileStream.once('drain', resolve));
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      fileStream.end((err) => (err ? reject(err) : resolve()));
+    });
+
+    if (totalBytes < 100) {
+      throw new Error('Google TTS returned empty audio.');
+    }
+  } catch (err) {
+    fileStream.destroy();
+    await fs.unlink(outPath).catch(() => {});
+    throw err;
+  }
 }
 
-// 5. Handle Incoming Call: Answer -> Play Random Tamil Message & Voice -> Hang Up
+// Disk-cached audio lookup for the 10 static Tamil incoming replies (zero RAM, instant answer)
+async function getOrCreateIncomingAudio(msgIndex, voiceIndex) {
+  const msg = INCOMING_TAMIL_MESSAGES[msgIndex];
+  const voiceObj = INCOMING_TAMIL_VOICES[voiceIndex];
+  const cacheFile = path.join(INCOMING_CACHE_DIR, `msg_${msgIndex}_v_${voiceIndex}.mp3`);
+
+  try {
+    const stat = await fs.stat(cacheFile);
+    if (stat.size > 100) {
+      return { filePath: cacheFile, voiceLabel: voiceObj.label };
+    }
+  } catch {
+    // Cache miss — generate once and store in /tmp
+  }
+
+  const tempWrite = `${cacheFile}.${Date.now()}.tmp`;
+  let usedVoiceLabel = voiceObj.label;
+
+  try {
+    await generateEdgeTTSToFile(msg, voiceObj.voice, tempWrite);
+  } catch {
+    await generateGoogleTTSToFile(msg, 'ta', tempWrite);
+    usedVoiceLabel = 'Google Tamil (Fallback)';
+  }
+
+  await fs.rename(tempWrite, cacheFile);
+  return { filePath: cacheFile, voiceLabel: usedVoiceLabel };
+}
+
+// 5. Handle Incoming Call: Answer -> Play Cached/Generated Random Tamil Message -> Hang Up
 async function handleIncomingCall(call) {
-  if (!autoAnswerEnabled) return;
+  if (!autoAnswerEnabled || isShuttingDown) return;
 
+  // Enforce strict VoIP concurrency cap to stay safely under Render's 512 MB RAM ceiling
+  if (activeIncomingCalls >= MAX_CONCURRENT_INCOMING || activeCall) {
+    console.log('[Incoming] Skipped auto-answer because another call is currently active.');
+    return;
+  }
+
+  activeIncomingCalls += 1;
   const caller = (call.peerJid || call.from || 'Unknown').split('@')[0];
-  const randomMsg =
-    INCOMING_TAMIL_MESSAGES[Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length)];
-  const randomVoice =
-    INCOMING_TAMIL_VOICES[Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length)];
+  const msgIndex = Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length);
+  const voiceIndex = Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length);
 
-  const tempFile = path.resolve(`./incoming_${Date.now()}_${Math.floor(Math.random() * 1000)}.mp3`);
   let player = null;
   let cleaned = false;
   let safetyTimer = null;
 
-  const cleanup = async () => {
+  const cleanup = () => {
     if (cleaned) return;
     cleaned = true;
-    if (safetyTimer) clearTimeout(safetyTimer);
-    try { player?.stop(); } catch {}
-    await fs.unlink(tempFile).catch(() => {});
+    activeIncomingCalls = Math.max(0, activeIncomingCalls - 1);
+    if (safetyTimer) {
+      clearTimeout(safetyTimer);
+      safetyTimer = null;
+    }
+    try {
+      player?.stop();
+      player?.removeAllListeners?.();
+    } catch {}
+    try {
+      call?.removeAllListeners?.();
+    } catch {}
+    player = null;
   };
 
   try {
-    // Generate audio first (with Google Tamil fallback if Edge TTS fails)
-    let mp3Buffer;
-    let usedVoiceLabel = randomVoice.label;
-    try {
-      mp3Buffer = await generateEdgeTTS(randomMsg, randomVoice.voice);
-    } catch {
-      mp3Buffer = await generateGoogleTTS(randomMsg, 'ta');
-      usedVoiceLabel = 'Google Tamil (Fallback)';
-    }
+    const { filePath, voiceLabel } = await getOrCreateIncomingAudio(msgIndex, voiceIndex);
 
-    await fs.writeFile(tempFile, mp3Buffer);
-
-    // Accept the incoming call
     await call.accept();
-    lastIncomingInfo = `Answered +${caller} (${usedVoiceLabel}) at ${new Date().toLocaleTimeString('en-IN')}`;
+    lastIncomingInfo = `Answered +${caller} (${voiceLabel}) at ${new Date().toLocaleTimeString('en-IN', {
+      timeZone: 'Asia/Kolkata',
+    })}`;
     console.log(`[Incoming] ${lastIncomingInfo}`);
 
     player = createAudioPlayer();
@@ -194,7 +355,7 @@ async function handleIncomingCall(call) {
     const startPlayback = () => {
       if (hasPlayed || cleaned) return;
       hasPlayed = true;
-      player.play(createAudioResource(tempFile));
+      player.play(createAudioResource(filePath));
     };
 
     // Hang up as soon as the Tamil greeting finishes
@@ -227,22 +388,67 @@ async function handleIncomingCall(call) {
   } catch (err) {
     console.error('[Incoming Call Error]', err?.message || err);
     try { call.hangup(); } catch {}
-    await cleanup();
+    cleanup();
   }
 }
 
-// 6. Start WhatsApp & Baileys VoIP
+// 6. Cleanly teardown old WhatsApp socket & VoIP manager to prevent memory leaks across reconnects
+function teardownWhatsApp() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  try {
+    calls?.removeAllListeners?.();
+  } catch {}
+  calls = null;
+
+  if (sock) {
+    try {
+      sock.ev.removeAllListeners('creds.update');
+      sock.ev.removeAllListeners('connection.update');
+      sock.ws?.close?.();
+      sock.end?.(undefined);
+    } catch {}
+    sock = null;
+  }
+}
+
+function scheduleReconnect() {
+  if (isShuttingDown || reconnectTimer) return;
+  const delay = Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(2, reconnectAttempts));
+  reconnectAttempts = Math.min(reconnectAttempts + 1, 5);
+  console.log(`[WhatsApp] Reconnecting in ${Math.round(delay / 1000)}s...`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    startWhatsApp();
+  }, delay);
+}
+
+// 7. Start WhatsApp & Baileys VoIP (Memory-Optimized Settings)
 async function startWhatsApp() {
-  if (isStartingWA) return;
+  if (isStartingWA || isShuttingDown) return;
   isStartingWA = true;
 
   try {
+    teardownWhatsApp();
     const { state, saveCreds } = await useMultiFileAuthState(AUTH_DIR);
 
     sock = makeWASocket({
       auth: state,
+      logger: silentLogger,
       syncFullHistory: false,
+      markOnlineOnConnect: false,
+      generateHighQualityLinkPreview: false,
       printQRInTerminal: false,
+      defaultQueryTimeoutMs: 30_000,
+      keepAliveIntervalMs: 25_000,
+      getMessage: async () => undefined,
+      shouldIgnoreJid: (jid) =>
+        !jid ||
+        jid === 'status@broadcast' ||
+        jid.endsWith('@broadcast') ||
+        jid.endsWith('@newsletter'),
     });
 
     calls = createCallManager(sock);
@@ -257,7 +463,8 @@ async function startWhatsApp() {
     sock.ev.on('connection.update', async ({ connection, lastDisconnect, qr }) => {
       if (qr) {
         try {
-          latestQR = await QRCode.toDataURL(qr, { margin: 2, width: 260 });
+          latestQR = await QRCode.toDataURL(qr, { margin: 2, width: 240 });
+          qrVersion = Date.now();
           connectionStatus = 'waiting_for_qr';
         } catch (err) {
           console.error('[QR Error]', err.message);
@@ -266,6 +473,8 @@ async function startWhatsApp() {
 
       if (connection === 'open') {
         latestQR = null;
+        qrVersion = 0;
+        reconnectAttempts = 0;
         connectionStatus = 'connected';
         console.log('[WhatsApp] Connected successfully.');
       }
@@ -278,20 +487,21 @@ async function startWhatsApp() {
         if (loggedOut) {
           console.log('[WhatsApp] Logged out. Clearing auth_info...');
           await fs.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
+          reconnectAttempts = 0;
         }
 
-        setTimeout(() => startWhatsApp(), 3000);
+        scheduleReconnect();
       }
     });
   } catch (err) {
-    console.error('[WhatsApp Init Error]', err.message);
-    setTimeout(() => startWhatsApp(), 5000);
+    console.error('[WhatsApp Init Error]', err?.message || err);
+    scheduleReconnect();
   } finally {
     isStartingWA = false;
   }
 }
 
-// 7. Cancellable Delay Helper
+// 8. Cancellable Delay Helper
 function cancellableDelay(ms) {
   return new Promise((resolve) => {
     activeDelayResolve = resolve;
@@ -303,7 +513,7 @@ function cancellableDelay(ms) {
   });
 }
 
-// 8. Place Single Outgoing Call — Starts Audio ONLY When Answered
+// 9. Place Single Outgoing Call — Starts Audio ONLY When Answered
 function placeSingleCall(jid, audioPath) {
   return new Promise(async (resolve) => {
     let finished = false;
@@ -314,15 +524,28 @@ function placeSingleCall(jid, audioPath) {
     const cleanup = (reason) => {
       if (finished) return;
       finished = true;
-      if (ringTimeout) clearTimeout(ringTimeout);
-      if (maxCallTimeout) clearTimeout(maxCallTimeout);
-      try { activePlayer?.stop(); } catch {}
+      if (ringTimeout) {
+        clearTimeout(ringTimeout);
+        ringTimeout = null;
+      }
+      if (maxCallTimeout) {
+        clearTimeout(maxCallTimeout);
+        maxCallTimeout = null;
+      }
+      try {
+        activePlayer?.stop();
+        activePlayer?.removeAllListeners?.();
+      } catch {}
+      try {
+        activeCall?.removeAllListeners?.();
+      } catch {}
       activePlayer = null;
       activeCall = null;
       resolve(reason);
     };
 
     try {
+      if (!calls) return cleanup('whatsapp_not_ready');
       const call = await calls.place(jid);
       activeCall = call;
 
@@ -371,12 +594,12 @@ function placeSingleCall(jid, audioPath) {
         cleanup('max_timeout');
       }, 900_000);
     } catch (err) {
-      cleanup(`error: ${err.message}`);
+      cleanup(`error: ${err?.message || err}`);
     }
   });
 }
 
-// 9. Instant Cancel Helper
+// 10. Instant Cancel Helper
 function cancelActiveCampaign() {
   campaignState.cancelled = true;
   campaignState.nextCallAt = null;
@@ -395,16 +618,35 @@ function cancelActiveCampaign() {
   }
 }
 
-// 10. API Endpoints
+// ---------------------------------------------------------------------------
+// API Endpoints
+// ---------------------------------------------------------------------------
+// Lightweight health endpoint for Render Health Checks & uptime monitors
+app.get('/health', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    uptimeSec: Math.round(process.uptime()),
+    connectionStatus,
+    memory: getMemoryStatsMB(),
+  });
+});
+
 app.get('/api/status', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const clientQrVersion = Number(req.query.qrv) || 0;
+  const includeQr = connectionStatus === 'waiting_for_qr' && latestQR && qrVersion !== clientQrVersion;
+
   res.json({
     connectionStatus,
-    qr: latestQR,
+    qr: includeQr ? latestQR : null,
+    qrVersion,
     audioReady,
     audioVersion,
     autoAnswerEnabled,
     lastIncomingInfo,
     campaign: campaignState,
+    memory: getMemoryStatsMB(),
   });
 });
 
@@ -413,21 +655,24 @@ app.post('/api/toggle-auto-answer', (req, res) => {
   res.json({ ok: true, autoAnswerEnabled });
 });
 
-app.get('/api/audio', (req, res) => {
+app.get('/api/audio', (_req, res) => {
   if (!audioReady) return res.status(404).send('No audio generated yet.');
   res.setHeader('Content-Type', 'audio/mpeg');
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(AUDIO_PATH);
 });
 
-app.post('/api/logout', async (req, res) => {
+app.post('/api/logout', async (_req, res) => {
   cancelActiveCampaign();
   try {
     await sock?.logout();
   } catch {}
+  teardownWhatsApp();
   await fs.rm(AUTH_DIR, { recursive: true, force: true }).catch(() => {});
   connectionStatus = 'connecting';
   latestQR = null;
+  qrVersion = 0;
+  reconnectAttempts = 0;
   res.json({ ok: true });
   setTimeout(() => startWhatsApp(), 1500);
 });
@@ -436,33 +681,44 @@ app.post('/api/generate-audio', async (req, res) => {
   if (campaignState.running) {
     return res.status(400).json({ error: 'Cannot generate audio while calls are running.' });
   }
+  if (isGeneratingAudio) {
+    return res.status(429).json({ error: 'Audio generation is already in progress.' });
+  }
 
   const text = String(req.body.text || '').trim();
-  const engine = req.body.engine || 'edge';
-  const voice = req.body.voice || 'ta-IN-PallaviNeural';
+  const engine = req.body.engine === 'google' ? 'google' : 'edge';
+  const voice = String(req.body.voice || 'ta-IN-PallaviNeural');
 
   if (!text) {
     return res.status(400).json({ error: 'Please paste text before generating audio.' });
   }
+  if (text.length > MAX_TTS_CHARS) {
+    return res.status(400).json({
+      error: `Text is too long (${text.length} chars). Maximum allowed is ${MAX_TTS_CHARS} characters.`,
+    });
+  }
 
+  isGeneratingAudio = true;
   try {
-    const mp3Buffer =
-      engine === 'google'
-        ? await generateGoogleTTS(text, voice.startsWith('en') ? 'en' : 'ta')
-        : await generateEdgeTTS(text, voice);
+    await ensureTempDirs();
 
-    if (!mp3Buffer || mp3Buffer.length < 100) {
-      throw new Error('TTS returned empty audio.');
+    if (engine === 'google') {
+      await generateGoogleTTSToFile(text, voice.startsWith('en') ? 'en' : 'ta', AUDIO_TMP_PATH);
+    } else {
+      await generateEdgeTTSToFile(text, voice, AUDIO_TMP_PATH);
     }
 
-    await fs.writeFile(AUDIO_PATH, mp3Buffer);
+    await fs.rename(AUDIO_TMP_PATH, AUDIO_PATH);
     audioReady = true;
     audioVersion = Date.now();
 
     res.json({ ok: true, audioUrl: `/api/audio?v=${audioVersion}` });
   } catch (err) {
-    console.error('[TTS Error]', err);
+    console.error('[TTS Error]', err?.message || err);
+    await fs.unlink(AUDIO_TMP_PATH).catch(() => {});
     res.status(500).json({ error: `TTS generation failed: ${err.message}` });
+  } finally {
+    isGeneratingAudio = false;
   }
 });
 
@@ -506,7 +762,7 @@ app.post('/api/start-calls', async (req, res) => {
 
   try {
     for (let i = 1; i <= repeatCount; i++) {
-      if (campaignState.cancelled) break;
+      if (campaignState.cancelled || isShuttingDown) break;
 
       campaignState.currentCall = i;
       campaignState.nextCallAt = null;
@@ -514,7 +770,7 @@ app.post('/api/start-calls', async (req, res) => {
 
       await placeSingleCall(jid, AUDIO_PATH);
 
-      if (i < repeatCount && !campaignState.cancelled) {
+      if (i < repeatCount && !campaignState.cancelled && !isShuttingDown) {
         campaignState.nextCallAt = Date.now() + delayMs;
         campaignState.statusText = `Call ${i} ended. Waiting for call ${i + 1} of ${repeatCount}...`;
         await cancellableDelay(delayMs);
@@ -534,14 +790,15 @@ app.post('/api/start-calls', async (req, res) => {
   }
 });
 
-app.post('/api/cancel-calls', (req, res) => {
+app.post('/api/cancel-calls', (_req, res) => {
   cancelActiveCampaign();
   res.json({ ok: true });
 });
 
-// 11. Professional Dark Gray Web Dashboard
-app.get('/', (req, res) => {
-  res.send(`<!DOCTYPE html>
+// ---------------------------------------------------------------------------
+// Pre-allocated Professional Dark Gray Web Dashboard (Zero per-request alloc)
+// ---------------------------------------------------------------------------
+const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
@@ -562,6 +819,8 @@ app.get('/', (req, res) => {
       --amber-text: #facc15;
       --red: #dc2626;
       --red-hover: #b91c1c;
+      --red-bg: rgba(220, 38, 38, 0.15);
+      --red-text: #f87171;
     }
     * { box-sizing: border-box; }
     body {
@@ -589,8 +848,23 @@ app.get('/', (req, res) => {
       margin-bottom: 16px;
       padding-bottom: 14px;
       border-bottom: 1px solid var(--border);
+      gap: 10px;
     }
     .header h1 { margin: 0; font-size: 1.15rem; font-weight: 600; letter-spacing: -0.01em; }
+    .header-actions { display: flex; align-items: center; gap: 8px; }
+    .ram-pill {
+      font-size: 0.72rem;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      border-radius: 999px;
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .ram-pill.warn { color: var(--amber-text); border-color: rgba(250, 204, 21, 0.35); }
+    .ram-pill.high { color: var(--red-text); border-color: rgba(248, 113, 113, 0.4); }
+
     .badge {
       display: inline-flex;
       align-items: center;
@@ -603,6 +877,22 @@ app.get('/', (req, res) => {
     .badge-ok { background: var(--green-bg); color: var(--green-text); border: 1px solid rgba(74,222,128,0.2); }
     .badge-warn { background: var(--amber-bg); color: var(--amber-text); border: 1px solid rgba(250,204,21,0.2); }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    .toast {
+      margin-top: 12px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 0.84rem;
+      border: 1px solid var(--border);
+      background: var(--red-bg);
+      color: var(--red-text);
+      border-color: rgba(248, 113, 113, 0.28);
+    }
+    .toast.ok {
+      background: var(--green-bg);
+      color: var(--green-text);
+      border-color: rgba(74, 222, 128, 0.25);
+    }
 
     .qr-box { text-align: center; padding: 24px 10px; }
     .qr-box p { color: var(--muted); font-size: 0.9rem; margin: 0 0 16px; }
@@ -741,8 +1031,13 @@ app.get('/', (req, res) => {
     <div class="card">
       <div class="header">
         <h1>Meena Marketing Voice</h1>
-        <button id="logoutBtn" class="btn-link hidden" onclick="logoutWA()">Logout</button>
+        <div class="header-actions">
+          <span id="ramPill" class="ram-pill" title="Render 512 MB Free Tier RAM usage">RAM: -- MB</span>
+          <button id="logoutBtn" class="btn-link hidden" onclick="logoutWA()">Logout</button>
+        </div>
       </div>
+
+      <div id="toastBox" class="toast hidden"></div>
 
       <!-- QR Section -->
       <div id="qrSection">
@@ -771,7 +1066,7 @@ app.get('/', (req, res) => {
           </div>
         </div>
 
-        <div class="section-title">1. Outgoing Voice & Script</div>
+        <div class="section-title">1. Outgoing Voice &amp; Script</div>
         <div class="row">
           <div>
             <label class="field-label">TTS Engine</label>
@@ -786,11 +1081,11 @@ app.get('/', (req, res) => {
           </div>
         </div>
 
-        <label class="field-label">Message Text (Any length)</label>
-        <textarea id="scriptText" placeholder="Paste your Tamil or English message here..."></textarea>
-        <div class="meta"><span id="charCount">0</span> characters</div>
+        <label class="field-label">Message Text (Up to 15,000 chars)</label>
+        <textarea id="scriptText" maxlength="15000" placeholder="Paste your Tamil or English message here..."></textarea>
+        <div class="meta"><span id="charCount">0</span> / 15,000 characters</div>
 
-        <button id="genBtn" class="btn-secondary" onclick="generateAudio()">Generate Audio & Preview</button>
+        <button id="genBtn" class="btn-secondary" onclick="generateAudio()">Generate Audio &amp; Preview</button>
 
         <div id="previewBox" class="preview-box hidden">
           <div class="preview-label">Audio Ready — Preview before calling</div>
@@ -849,6 +1144,17 @@ app.get('/', (req, res) => {
 
     let nextCallTimestamp = null;
     let lastAudioVersion = 0;
+    let lastQrVersion = 0;
+    let pollTimer = null;
+    let toastTimer = null;
+
+    function showToast(msg, isOk = false) {
+      const box = document.getElementById('toastBox');
+      box.textContent = msg;
+      box.className = 'toast' + (isOk ? ' ok' : '');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => box.classList.add('hidden'), 5000);
+    }
 
     function updateVoices() {
       const engine = document.getElementById('engine').value;
@@ -875,7 +1181,7 @@ app.get('/', (req, res) => {
       const text = document.getElementById('scriptText').value.trim();
       const engine = document.getElementById('engine').value;
       const voice = document.getElementById('voice').value;
-      if (!text) return alert('Please paste your text first.');
+      if (!text) return showToast('Please paste your text first.');
 
       const btn = document.getElementById('genBtn');
       btn.disabled = true;
@@ -894,8 +1200,9 @@ app.get('/', (req, res) => {
         player.src = data.audioUrl;
         player.load();
         document.getElementById('previewBox').classList.remove('hidden');
+        showToast('Audio generated and ready to preview.', true);
       } catch (err) {
-        alert(err.message);
+        showToast(err.message);
       } finally {
         btn.disabled = false;
         btn.textContent = 'Generate Audio & Preview';
@@ -914,7 +1221,7 @@ app.get('/', (req, res) => {
         body: JSON.stringify({ phone, repeatCount, delayValue, delayUnit }),
       });
       const data = await res.json();
-      if (!res.ok) alert(data.error || 'Could not start calls');
+      if (!res.ok) showToast(data.error || 'Could not start calls');
       pollStatus();
     }
 
@@ -926,6 +1233,7 @@ app.get('/', (req, res) => {
     async function logoutWA() {
       if (!confirm('Disconnect WhatsApp and generate a new QR code?')) return;
       await fetch('/api/logout', { method: 'POST' });
+      lastQrVersion = 0;
       pollStatus();
     }
 
@@ -948,10 +1256,25 @@ app.get('/', (req, res) => {
     }
     setInterval(updateCountdown, 1000);
 
+    function scheduleNextPoll(isActive) {
+      if (pollTimer) clearTimeout(pollTimer);
+      if (document.hidden) return;
+      pollTimer = setTimeout(pollStatus, isActive ? 2000 : 4500);
+    }
+
     async function pollStatus() {
+      let isActive = false;
       try {
-        const res = await fetch('/api/status');
+        const res = await fetch('/api/status?qrv=' + lastQrVersion);
+        if (!res.ok) throw new Error('status error');
         const data = await res.json();
+
+        if (data.memory) {
+          const pill = document.getElementById('ramPill');
+          const rss = data.memory.rssMB;
+          pill.textContent = \`RAM: \${rss} / \${data.memory.limitMB} MB\`;
+          pill.className = 'ram-pill' + (rss >= 420 ? ' high' : rss >= 340 ? ' warn' : '');
+        }
 
         const connected = data.connectionStatus === 'connected';
         document.getElementById('qrSection').classList.toggle('hidden', connected);
@@ -959,8 +1282,10 @@ app.get('/', (req, res) => {
         document.getElementById('logoutBtn').classList.toggle('hidden', !connected);
 
         if (!connected) {
+          isActive = true;
           document.getElementById('connBadge').textContent = data.connectionStatus.replace(/_/g, ' ');
           if (data.qr) {
+            lastQrVersion = data.qrVersion || Date.now();
             document.getElementById('qrImg').src = data.qr;
             document.getElementById('qrImg').classList.remove('hidden');
             document.getElementById('qrMsg').textContent = 'Open WhatsApp → Linked Devices → Link a Device';
@@ -978,6 +1303,7 @@ app.get('/', (req, res) => {
         }
 
         const running = data.campaign.running;
+        if (running) isActive = true;
         nextCallTimestamp = data.campaign.nextCallAt;
         document.getElementById('statusText').textContent = data.campaign.statusText;
         document.getElementById('statusBox').classList.toggle('active', running);
@@ -990,16 +1316,52 @@ app.get('/', (req, res) => {
         document.getElementById('cancelBtn').classList.toggle('hidden', !running);
         updateCountdown();
       } catch {}
+      scheduleNextPoll(isActive);
     }
 
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) pollStatus();
+    });
+
     pollStatus();
-    setInterval(pollStatus, 2000);
   </script>
 </body>
-</html>`);
+</html>`;
+
+app.get('/', (_req, res) => {
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(DASHBOARD_HTML);
 });
 
-app.listen(PORT, () => {
-  console.log(`Dashboard running on port ${PORT}`);
-  startWhatsApp();
-});
+// ---------------------------------------------------------------------------
+// Server Boot & Graceful Shutdown (Render SIGTERM Support)
+// ---------------------------------------------------------------------------
+let server = null;
+
+async function shutdown(signal) {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
+  console.log(`[Shutdown] Received ${signal}. Cleaning up...`);
+
+  cancelActiveCampaign();
+  teardownWhatsApp();
+
+  if (server) {
+    await new Promise((resolve) => server.close(resolve));
+  }
+  await fs.rm(TMP_BASE, { recursive: true, force: true }).catch(() => {});
+  process.exit(0);
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));
+
+(async () => {
+  await ensureTempDirs();
+  server = app.listen(PORT, HOST, () => {
+    console.log(`Meena Marketing Voice running on http://${HOST}:${PORT}`);
+    startWhatsApp();
+  });
+})();
+```
