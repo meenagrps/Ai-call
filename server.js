@@ -1,4 +1,4 @@
-```javascript
+
 import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
@@ -1364,4 +1364,3 @@ process.on('SIGINT', () => shutdown('SIGINT'));
     startWhatsApp();
   });
 })();
-```
