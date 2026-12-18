@@ -9,7 +9,53 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Install dependencies, deploy app, and open port 3000
+      - name: 1. Setup 2 GB swap and wait for any running dnf
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.ORACLE_HOST }}
+          username: opc
+          port: 22
+          key: ${{ secrets.ORACLE_KEY }}
+          command_timeout: 10m
+          script: |
+            set -e
+            while pgrep -x dnf >/dev/null 2>&1 || pgrep -x dnf-3 >/dev/null 2>&1; do
+              echo "Waiting for background dnf to finish..."
+              sleep 10
+            done
+            if ! swapon --show | grep -q '/swapfile'; then
+              if [ ! -f /swapfile ]; then
+                sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
+                sudo chmod 600 /swapfile
+                sudo mkswap /swapfile
+              fi
+              sudo swapon /swapfile || true
+              grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+            fi
+            free -h
+
+      - name: 2. Install base tools and FFmpeg (skips if installed)
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.ORACLE_HOST }}
+          username: opc
+          port: 22
+          key: ${{ secrets.ORACLE_KEY }}
+          command_timeout: 25m
+          script: |
+            set -e
+            if ! command -v git >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
+              sudo dnf install -y oracle-epel-release-el9 dnf-plugins-core git curl gcc gcc-c++ make python3
+            fi
+            if ! command -v ffmpeg >/dev/null 2>&1; then
+              sudo dnf config-manager --set-enabled ol9_codeready_builder || true
+              sudo dnf install -y --nogpgcheck https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-9.noarch.rpm || true
+              sudo dnf install -y ffmpeg || sudo dnf install -y ffmpeg-free || true
+            fi
+            git --version
+            ffmpeg -version | head -n 1 || echo "FFmpeg not installed"
+
+      - name: 3. Install Node.js 24 and PM2 (skips if installed)
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.ORACLE_HOST }}
@@ -20,25 +66,6 @@ jobs:
           script: |
             set -e
             export PATH=$PATH:/usr/local/bin:/usr/bin
-
-            # 1. Add 2 GB swap if missing (helps prevent out-of-memory on 1 GB RAM)
-            if [ ! -f /swapfile ]; then
-              sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
-              sudo chmod 600 /swapfile
-              sudo mkswap /swapfile
-              sudo swapon /swapfile
-              echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
-            fi
-
-            # 2. Install base tools and FFmpeg if missing
-            if ! command -v git >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
-              sudo dnf install -y oracle-epel-release-el9 dnf-plugins-core git curl gcc gcc-c++ make python3
-              sudo dnf config-manager --set-enabled ol9_codeready_builder || true
-              sudo dnf install -y --nogpgcheck https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-9.noarch.rpm || true
-              sudo dnf install -y ffmpeg || sudo dnf install -y ffmpeg-free || true
-            fi
-
-            # 3. Install Node.js 24 and PM2 if missing
             if ! command -v node >/dev/null 2>&1; then
               curl -fsSL https://rpm.nodesource.com/setup_24.x | sudo -E bash -
               sudo dnf install -y nodejs
@@ -46,30 +73,36 @@ jobs:
             if ! command -v pm2 >/dev/null 2>&1; then
               sudo npm install -g pm2
             fi
+            node -v
+            pm2 -v
 
-            # 4. Clone or pull latest code
+      - name: 4. Deploy app, start PM2, and open port 3000
+        uses: appleboy/ssh-action@v1.2.5
+        with:
+          host: ${{ secrets.ORACLE_HOST }}
+          username: opc
+          port: 22
+          key: ${{ secrets.ORACLE_KEY }}
+          command_timeout: 15m
+          script: |
+            set -e
+            export PATH=$PATH:/usr/local/bin:/usr/bin
             if [ ! -d "/home/opc/app/.git" ]; then
               rm -rf /home/opc/app
-              git clone https://github.com/meenagrps/Ai-call.git /home/opc/app
+              GIT_TERMINAL_PROMPT=0 git clone https://github.com/meenagrps/Ai-call.git /home/opc/app
             fi
             cd /home/opc/app
-            git fetch origin main
+            GIT_TERMINAL_PROMPT=0 git fetch origin main
             git reset --hard origin/main
-            npm install
-
-            # 5. Start or restart the app
+            NODE_OPTIONS="--max-old-space-size=1024" npm install --no-audit --no-fund
             pm2 restart whatsapp-voip || pm2 start server.js --name whatsapp-voip
             pm2 save
             sudo env PATH=$PATH:/usr/local/bin:/usr/bin pm2 startup systemd -u opc --hp /home/opc || true
-
-            # 6. Open port 3000 inside Oracle Linux 9 firewalld
             if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
               sudo firewall-cmd --permanent --add-port=3000/tcp
               sudo firewall-cmd --reload
             fi
-
-            # 7. Print quick status in GitHub Actions logs
             sleep 3
             pm2 list
-            ss -tlnp | grep 3000 || true
+            sudo ss -tlnp | grep 3000 || echo "Port 3000 not listening yet"
             sudo firewall-cmd --list-ports || true
