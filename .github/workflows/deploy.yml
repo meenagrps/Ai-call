@@ -9,21 +9,67 @@ jobs:
   deploy:
     runs-on: ubuntu-latest
     steps:
-      - name: Pull latest code and restart server
+      - name: Install dependencies, deploy app, and open port 3000
         uses: appleboy/ssh-action@v1.2.5
         with:
           host: ${{ secrets.ORACLE_HOST }}
           username: opc
           port: 22
           key: ${{ secrets.ORACLE_KEY }}
+          command_timeout: 15m
           script: |
+            set -e
             export PATH=$PATH:/usr/local/bin:/usr/bin
-            if [ ! -d "/home/opc/app" ]; then
+
+            # 1. Add 2 GB swap if missing (helps prevent out-of-memory on 1 GB RAM)
+            if [ ! -f /swapfile ]; then
+              sudo fallocate -l 2G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=2048
+              sudo chmod 600 /swapfile
+              sudo mkswap /swapfile
+              sudo swapon /swapfile
+              echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab >/dev/null
+            fi
+
+            # 2. Install base tools and FFmpeg if missing
+            if ! command -v git >/dev/null 2>&1 || ! command -v ffmpeg >/dev/null 2>&1; then
+              sudo dnf install -y oracle-epel-release-el9 dnf-plugins-core git curl gcc gcc-c++ make python3
+              sudo dnf config-manager --set-enabled ol9_codeready_builder || true
+              sudo dnf install -y --nogpgcheck https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-9.noarch.rpm || true
+              sudo dnf install -y ffmpeg || sudo dnf install -y ffmpeg-free || true
+            fi
+
+            # 3. Install Node.js 24 and PM2 if missing
+            if ! command -v node >/dev/null 2>&1; then
+              curl -fsSL https://rpm.nodesource.com/setup_24.x | sudo -E bash -
+              sudo dnf install -y nodejs
+            fi
+            if ! command -v pm2 >/dev/null 2>&1; then
+              sudo npm install -g pm2
+            fi
+
+            # 4. Clone or pull latest code
+            if [ ! -d "/home/opc/app/.git" ]; then
+              rm -rf /home/opc/app
               git clone https://github.com/meenagrps/Ai-call.git /home/opc/app
             fi
             cd /home/opc/app
             git fetch origin main
             git reset --hard origin/main
             npm install
+
+            # 5. Start or restart the app
             pm2 restart whatsapp-voip || pm2 start server.js --name whatsapp-voip
             pm2 save
+            sudo env PATH=$PATH:/usr/local/bin:/usr/bin pm2 startup systemd -u opc --hp /home/opc || true
+
+            # 6. Open port 3000 inside Oracle Linux 9 firewalld
+            if command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld; then
+              sudo firewall-cmd --permanent --add-port=3000/tcp
+              sudo firewall-cmd --reload
+            fi
+
+            # 7. Print quick status in GitHub Actions logs
+            sleep 3
+            pm2 list
+            ss -tlnp | grep 3000 || true
+            sudo firewall-cmd --list-ports || true
