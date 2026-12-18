@@ -1,0 +1,17 @@
+{
+  "name": "whatsapp-voip-dashboard",
+  "version": "2.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "baileys": "^7.2.2",
+    "baileys-voip": "latest",
+    "express": "^4.21.0",
+    "google-tts-api": "^2.0.2",
+    "msedge-tts": "^2.1.1",
+    "node-datachannel": "latest",
+    "qrcode": "^1.5.4"
+  }
+}
