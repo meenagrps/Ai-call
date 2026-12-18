@@ -17,6 +17,7 @@ import {
   createAudioPlayer,
   createAudioResource,
   createCallManager,
+  entersState,
 } from 'baileys-voip';
 
 // Prevent IPv6 WebSocket timeouts on cloud VMs (Render / Docker)
@@ -638,9 +639,15 @@ async function resolveIncomingAudioFast() {
   return getOrCreateIncomingAudio(msgIndex, voiceIndex);
 }
 
-// 5. Handle Incoming Call: Subscribe -> Accept Immediately -> Warmup -> Play -> Hang Up
-async function handleIncomingCall(call) {
+// 5. Handle Incoming Call (baileys-voip v7.2+ IncomingCall offer -> accept() -> Call)
+async function handleIncomingCall(offer) {
   if (!autoAnswerEnabled || isShuttingDown) return;
+
+  // Skip group calls automatically so auto-answer only handles 1:1 customer calls
+  if (offer?.isGroup) {
+    pushIncomingLog('Skipped incoming group call.');
+    return;
+  }
 
   // Enforce strict VoIP concurrency cap to stay safely under Render's 512 MB RAM ceiling
   if (activeIncomingCalls >= MAX_CONCURRENT_INCOMING || activeCall) {
@@ -649,18 +656,30 @@ async function handleIncomingCall(call) {
   }
 
   activeIncomingCalls += 1;
-  const peerJid = call.peerJid || call.from || '';
-  const caller = (peerJid || 'Unknown').split('@')[0];
+  // IncomingCall exposes callerPn (phone number JID), caller (user JID), and from (device JID)
+  const peerJid = offer.callerPn || offer.caller || offer.from || '';
+  const callerRaw = (peerJid || 'Unknown').split('@')[0].split(':')[0];
+  const caller = callerRaw || offer.name || 'Unknown';
 
+  let acceptedCall = null;
   let player = null;
   let cleaned = false;
   let safetyTimer = null;
   let warmupTimer = null;
-  let fallbackStartTimer = null;
   let hasStartedPlayback = false;
   let enteredPlaying = false;
   let acceptedAt = null;
   let followUpSent = false;
+
+  const safeHangup = () => {
+    try {
+      if (acceptedCall) {
+        Promise.resolve(acceptedCall.hangup()).catch(() => {});
+      } else if (typeof offer.reject === 'function') {
+        Promise.resolve(offer.reject()).catch(() => {});
+      }
+    } catch {}
+  };
 
   const cleanup = (reason = 'done') => {
     if (cleaned) return;
@@ -674,18 +693,15 @@ async function handleIncomingCall(call) {
       clearTimeout(warmupTimer);
       warmupTimer = null;
     }
-    if (fallbackStartTimer) {
-      clearTimeout(fallbackStartTimer);
-      fallbackStartTimer = null;
-    }
     try {
       player?.stop();
       player?.removeAllListeners?.();
     } catch {}
     try {
-      call?.removeAllListeners?.();
+      acceptedCall?.removeAllListeners?.();
     } catch {}
     player = null;
+    acceptedCall = null;
     pushIncomingLog(`+${caller} ended (${reason}).`);
 
     if (incomingFollowUpEnabled && !followUpSent && peerJid) {
@@ -698,39 +714,47 @@ async function handleIncomingCall(call) {
 
   // Start safety cap BEFORE awaiting anything so activeIncomingCalls can never get stuck
   safetyTimer = setTimeout(() => {
-    try {
-      call.hangup();
-    } catch {}
+    safeHangup();
     cleanup('safety_timeout');
   }, 45_000);
 
   try {
-    pushIncomingLog(`Ringing from +${caller}...`);
-    const { filePath, voiceLabel } = await resolveIncomingAudioFast();
+    pushIncomingLog(`Ringing from +${caller}${offer.isVideo ? ' (video)' : ''}...`);
 
-    // Create & subscribe player BEFORE accept() so the audio pipeline is bound prior to ICE/SRTP active
+    // Resolve cached audio and accept the incoming offer; accept() returns the live Call object
+    const [{ filePath, voiceLabel }, call] = await Promise.all([
+      resolveIncomingAudioFast(),
+      offer.accept(),
+    ]);
+
+    if (cleaned) {
+      Promise.resolve(call?.hangup?.()).catch(() => {});
+      return;
+    }
+
+    acceptedCall = call;
+    acceptedAt = Date.now();
+    sessionStats.incomingAnswered += 1;
+    lastIncomingInfo = `Answered +${caller} (${voiceLabel}) at ${formatISTTime()}`;
+    pushIncomingLog(`Accepted +${caller} (${voiceLabel}).`);
+
+    // Create & subscribe audio player on the RETURNED Call object
     player = createAudioPlayer();
-    call.subscribe(player);
+    acceptedCall.subscribe(player);
 
     const triggerPlayback = (source) => {
       if (hasStartedPlayback || cleaned) return;
       hasStartedPlayback = true;
-      if (fallbackStartTimer) {
-        clearTimeout(fallbackStartTimer);
-        fallbackStartTimer = null;
-      }
 
       // Give caller's handset ~1s to switch from ringtone to VoIP speaker
       warmupTimer = setTimeout(() => {
-        if (cleaned || !player) return;
+        if (cleaned || !player || !acceptedCall) return;
         try {
           pushIncomingLog(`Playing ${voiceLabel} to +${caller} (${source})...`);
           player.play(createAudioResource(filePath));
         } catch (err) {
           pushIncomingLog(`Playback error for +${caller}: ${err?.message || err}`);
-          try {
-            call.hangup();
-          } catch {}
+          safeHangup();
           cleanup('play_error');
         }
       }, INCOMING_AUDIO_WARMUP_MS);
@@ -743,9 +767,7 @@ async function handleIncomingCall(call) {
 
     player.on('error', (err) => {
       pushIncomingLog(`AudioPlayer error on +${caller}: ${err?.message || err}`);
-      try {
-        call.hangup();
-      } catch {}
+      safeHangup();
       cleanup('player_error');
     });
 
@@ -754,49 +776,52 @@ async function handleIncomingCall(call) {
       if (enteredPlaying) {
         const durSec = acceptedAt ? Math.max(1, Math.round((Date.now() - acceptedAt) / 1000)) : 0;
         lastIncomingInfo = `Answered +${caller} (${voiceLabel}, ~${durSec}s) at ${formatISTTime()}`;
-        try {
-          call.hangup();
-        } catch {}
+        safeHangup();
         cleanup('finished_speaking');
       }
     });
 
-    call.on('stateChange', (_oldState, newState) => {
+    acceptedCall.on('error', (err) => {
+      pushIncomingLog(`Call media error on +${caller}: ${err?.message || err}`);
+      safeHangup();
+      cleanup('media_error');
+    });
+
+    acceptedCall.on('stateChange', (_oldState, newState) => {
       const status = newState?.status;
       if (status === CallStatus.Active) {
         acceptedAt = acceptedAt || Date.now();
         triggerPlayback('state_active');
       }
       if (status === CallStatus.Ended) {
-        cleanup('caller_ended');
+        const endReason = newState?.endReason ? `ended:${newState.endReason}` : 'caller_ended';
+        cleanup(endReason);
       }
     });
 
-    // Accept the call now that listeners & player subscription are ready
-    await call.accept();
-    acceptedAt = Date.now();
-    sessionStats.incomingAnswered += 1;
-    lastIncomingInfo = `Answered +${caller} (${voiceLabel}) at ${formatISTTime()}`;
-    pushIncomingLog(`Accepted +${caller} (${voiceLabel}).`);
-
-    // Handle cases where call is already Active immediately after accept()
-    const currentStatus = call.state?.status ?? call.status;
+    // Wait for media relay to transition Connecting -> Active
+    const currentStatus = acceptedCall.state?.status ?? acceptedCall.status;
     if (currentStatus === CallStatus.Active) {
       triggerPlayback('immediate_active');
+    } else if (currentStatus === CallStatus.Ended) {
+      cleanup('ended_after_accept');
     } else {
-      // Fallback: if baileys-voip misses emitting Active after accept(), start playback after 1.5s
-      fallbackStartTimer = setTimeout(() => {
-        const st = call.state?.status ?? call.status;
-        if (!hasStartedPlayback && !cleaned && st !== CallStatus.Ended) {
-          triggerPlayback('accept_fallback');
+      try {
+        await entersState(acceptedCall, CallStatus.Active, 25_000);
+        if (!cleaned) {
+          triggerPlayback('enters_active');
         }
-      }, 1_500);
+      } catch {
+        if (!cleaned) {
+          pushIncomingLog(`Media connect timeout for +${caller}.`);
+          safeHangup();
+          cleanup('media_timeout');
+        }
+      }
     }
   } catch (err) {
     pushIncomingLog(`Incoming error for +${caller}: ${err?.message || err}`);
-    try {
-      call.hangup();
-    } catch {}
+    safeHangup();
     cleanup('exception');
   }
 }
@@ -863,8 +888,24 @@ async function startWhatsApp() {
     calls = createCallManager(sock);
 
     // Listen for incoming calls and auto-answer with Tamil message
-    calls.on('incoming', (call) => {
-      handleIncomingCall(call);
+    calls.on('incoming', (offer) => {
+      handleIncomingCall(offer);
+    });
+
+    // Surface VoIP manager errors & call lifecycle diagnostics (not swallowed by silentLogger)
+    calls.on('error', (err) => {
+      console.error('[Calls Manager Error]', err?.message || err);
+      pushIncomingLog(`VoIP manager error: ${err?.message || err}`);
+    });
+
+    calls.on('missed', (info) => {
+      const who = (info?.callerPn || info?.caller || info?.from || 'Unknown').split('@')[0].split(':')[0];
+      pushIncomingLog(`Missed call from +${who} (${info?.reason || 'missed'}).`);
+    });
+
+    calls.on('endedElsewhere', (info) => {
+      const who = (info?.callerPn || info?.caller || info?.from || 'Unknown').split('@')[0].split(':')[0];
+      pushIncomingLog(`Call from +${who} handled on another device (${info?.reason || 'elsewhere'}).`);
     });
 
     sock.ev.on('creds.update', saveCreds);
@@ -976,7 +1017,7 @@ function placeSingleCall(jid, audioPath) {
 
       if (campaignState.cancelled) {
         try {
-          call.hangup();
+          Promise.resolve(call.hangup()).catch(() => {});
         } catch {}
         return cleanup('cancelled');
       }
@@ -1002,7 +1043,7 @@ function placeSingleCall(jid, audioPath) {
           } catch (err) {
             console.error('[Outgoing Play Error]', err?.message || err);
             try {
-              call.hangup();
+              Promise.resolve(call.hangup()).catch(() => {});
             } catch {}
             cleanup(`play_error: ${err?.message || err}`);
           }
@@ -1013,7 +1054,7 @@ function placeSingleCall(jid, audioPath) {
         if (!hasStartedPlayback) {
           campaignState.statusText = `Call ${campaignState.currentCall}/${campaignState.totalCalls}: No answer (timed out).`;
           try {
-            call.hangup();
+            Promise.resolve(call.hangup()).catch(() => {});
           } catch {}
           cleanup('no_answer');
         }
@@ -1026,7 +1067,7 @@ function placeSingleCall(jid, audioPath) {
       player.on('error', (err) => {
         console.error('[Outgoing AudioPlayer Error]', err?.message || err);
         try {
-          call.hangup();
+          Promise.resolve(call.hangup()).catch(() => {});
         } catch {}
         cleanup(`player_error: ${err?.message || err}`);
       });
@@ -1034,10 +1075,18 @@ function placeSingleCall(jid, audioPath) {
       player.on(AudioPlayerStatus.Idle, () => {
         if (enteredPlaying) {
           try {
-            call.hangup();
+            Promise.resolve(call.hangup()).catch(() => {});
           } catch {}
           cleanup('finished_speaking');
         }
+      });
+
+      call.on('error', (err) => {
+        console.error('[Outgoing Call Media Error]', err?.message || err);
+        try {
+          Promise.resolve(call.hangup()).catch(() => {});
+        } catch {}
+        cleanup(`media_error: ${err?.message || err}`);
       });
 
       call.on('stateChange', (_oldState, newState) => {
@@ -1056,7 +1105,7 @@ function placeSingleCall(jid, audioPath) {
 
       maxCallTimeout = setTimeout(() => {
         try {
-          call.hangup();
+          Promise.resolve(call.hangup()).catch(() => {});
         } catch {}
         cleanup('max_timeout');
       }, 900_000);
@@ -1076,7 +1125,7 @@ function cancelActiveCampaign() {
     activePlayer?.stop();
   } catch {}
   try {
-    activeCall?.hangup();
+    Promise.resolve(activeCall?.hangup?.()).catch(() => {});
   } catch {}
 
   if (activeDelayTimer) {
@@ -1585,16 +1634,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#0f0f12" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <title>Meena Marketing — WhatsApp Voice</title>
   <style>
     :root {
-      --bg: #0f0f12;
-      --surface: #18181c;
-      --surface-2: #222228;
-      --border: #2e2e36;
+      --bg: #0b0b0e;
+      --surface: #16161a;
+      --surface-2: #202026;
+      --surface-3: #2a2a32;
+      --border: #2c2c35;
       --text: #f4f4f5;
-      --muted: #a1a1aa;
+      --muted: #9ca3af;
       --green: #16a34a;
       --green-bg: rgba(22, 163, 74, 0.14);
       --green-text: #4ade80;
@@ -1604,39 +1658,85 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       --red-hover: #b91c1c;
       --red-bg: rgba(220, 38, 38, 0.15);
       --red-text: #f87171;
+      --nav-h: 66px;
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+    html, body {
+      margin: 0;
+      padding: 0;
       background: var(--bg);
       color: var(--text);
-      margin: 0;
-      padding: 16px 12px 32px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      min-height: 100dvh;
+      overscroll-behavior-y: none;
+    }
+    body {
       display: flex;
       justify-content: center;
-      min-height: 100vh;
     }
-    .container { width: 100%; max-width: 520px; }
-    .card {
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 18px;
-      padding: 20px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+    .app-shell {
+      width: 100%;
+      max-width: 500px;
+      min-height: 100dvh;
+      display: flex;
+      flex-direction: column;
+      background: var(--bg);
+      position: relative;
     }
-    .header {
+
+    /* Sticky Native-Style Mobile App Top Bar */
+    .app-header {
+      position: sticky;
+      top: 0;
+      z-index: 30;
+      background: rgba(11, 11, 14, 0.88);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      border-bottom: 1px solid var(--border);
+      padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 16px;
-      padding-bottom: 14px;
-      border-bottom: 1px solid var(--border);
       gap: 10px;
     }
-    .header h1 { margin: 0; font-size: 1.12rem; font-weight: 650; letter-spacing: -0.015em; }
-    .header-actions { display: flex; align-items: center; gap: 8px; }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+    }
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: linear-gradient(135deg, #16a34a, #15803d);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 0.95rem;
+      flex-shrink: 0;
+      box-shadow: 0 4px 12px rgba(22, 163, 74, 0.28);
+    }
+    .brand-text { min-width: 0; }
+    .brand-text h1 {
+      margin: 0;
+      font-size: 0.98rem;
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .brand-sub {
+      font-size: 0.7rem;
+      color: var(--muted);
+      margin-top: 1px;
+    }
+    .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
     .ram-pill {
-      font-size: 0.72rem;
+      font-size: 0.7rem;
       color: var(--muted);
       background: var(--surface-2);
       border: 1px solid var(--border);
@@ -1648,90 +1748,98 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .ram-pill.warn { color: var(--amber-text); border-color: rgba(250, 204, 21, 0.35); }
     .ram-pill.high { color: var(--red-text); border-color: rgba(248, 113, 113, 0.4); }
 
+    /* Main Scrollable Content Area */
+    .app-main {
+      flex: 1;
+      padding: 14px 14px calc(var(--nav-h) + 24px + env(safe-area-inset-bottom));
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 16px;
+      margin-bottom: 12px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
+    }
+
     .badge {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       padding: 4px 10px;
       border-radius: 999px;
-      font-size: 0.76rem;
+      font-size: 0.75rem;
       font-weight: 600;
     }
-    .badge-ok { background: var(--green-bg); color: var(--green-text); border: 1px solid rgba(74,222,128,0.2); }
-    .badge-warn { background: var(--amber-bg); color: var(--amber-text); border: 1px solid rgba(250,204,21,0.2); }
+    .badge-ok { background: var(--green-bg); color: var(--green-text); border: 1px solid rgba(74,222,128,0.22); }
+    .badge-warn { background: var(--amber-bg); color: var(--amber-text); border: 1px solid rgba(250,204,21,0.22); }
     .badge-err { background: var(--red-bg); color: var(--red-text); border: 1px solid rgba(248,113,113,0.25); }
     .badge-muted { background: #27272a; color: var(--muted); border: 1px solid var(--border); }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
+
+    .conn-bar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      gap: 8px;
+    }
 
     .stats-strip {
       display: grid;
       grid-template-columns: repeat(3, 1fr);
       gap: 8px;
-      margin-top: 12px;
+      margin-bottom: 12px;
     }
     .stat-tile {
-      background: var(--surface-2);
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 8px 10px;
+      border-radius: 14px;
+      padding: 10px 8px;
       text-align: center;
     }
-    .stat-val { font-size: 1rem; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
-    .stat-lbl { font-size: 0.68rem; color: var(--muted); margin-top: 2px; text-transform: uppercase; letter-spacing: 0.04em; }
+    .stat-val { font-size: 1.12rem; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+    .stat-lbl { font-size: 0.66rem; color: var(--muted); margin-top: 2px; text-transform: uppercase; letter-spacing: 0.04em; }
 
     .toast {
-      margin-top: 12px;
-      padding: 10px 12px;
-      border-radius: 10px;
+      position: sticky;
+      top: calc(62px + env(safe-area-inset-top));
+      z-index: 25;
+      margin-bottom: 12px;
+      padding: 11px 14px;
+      border-radius: 12px;
       font-size: 0.84rem;
-      border: 1px solid rgba(248, 113, 113, 0.28);
-      background: var(--red-bg);
+      font-weight: 500;
+      border: 1px solid rgba(248, 113, 113, 0.32);
+      background: #2b1416;
       color: var(--red-text);
+      box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
     }
     .toast.ok {
-      background: var(--green-bg);
+      background: #12261a;
       color: var(--green-text);
-      border-color: rgba(74, 222, 128, 0.25);
+      border-color: rgba(74, 222, 128, 0.28);
     }
 
     .qr-box { text-align: center; padding: 24px 10px; }
     .qr-box p { color: var(--muted); font-size: 0.9rem; margin: 0 0 16px; }
-    .qr-box img { background: #ffffff; padding: 12px; border-radius: 14px; max-width: 240px; width: 100%; }
+    .qr-box img { background: #ffffff; padding: 12px; border-radius: 16px; max-width: 240px; width: 100%; }
 
-    .auto-box {
-      margin-top: 12px;
-      padding: 12px 14px;
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 12px;
-    }
-    .auto-top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
-    .auto-title { font-size: 0.88rem; font-weight: 600; color: var(--text); }
-    .auto-sub { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
+    .auto-top { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .auto-title { font-size: 0.94rem; font-weight: 650; color: var(--text); }
+    .auto-sub { font-size: 0.78rem; color: var(--muted); margin-top: 4px; line-height: 1.35; }
 
-    details.sub-panel {
-      margin-top: 10px;
-      border-top: 1px solid var(--border);
-      padding-top: 8px;
-    }
-    details.sub-panel summary {
-      font-size: 0.78rem;
-      color: #d4d4d8;
-      cursor: pointer;
-      user-select: none;
-      font-weight: 500;
-    }
     .mini-log {
       margin-top: 8px;
-      padding: 8px 10px;
-      background: #141417;
+      padding: 10px 12px;
+      background: #111114;
       border: 1px solid var(--border);
-      border-radius: 8px;
+      border-radius: 10px;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.72rem;
-      color: #a1a1aa;
-      line-height: 1.5;
-      max-height: 110px;
+      font-size: 0.74rem;
+      color: #b4b4bd;
+      line-height: 1.55;
+      max-height: 180px;
       overflow-y: auto;
       white-space: pre-wrap;
     }
@@ -1740,7 +1848,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .segmented {
       display: grid;
       grid-template-columns: 1fr 1fr;
-      background: #141418;
+      background: #111115;
       border: 1px solid var(--border);
       border-radius: 12px;
       padding: 4px;
@@ -1750,7 +1858,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     .seg-btn {
       margin: 0;
-      padding: 9px 10px;
+      padding: 10px;
+      min-height: 40px;
       border-radius: 9px;
       font-size: 0.84rem;
       font-weight: 600;
@@ -1760,7 +1869,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       transition: background 0.18s, color 0.18s, box-shadow 0.18s;
     }
     .seg-btn.active {
-      background: #2b2b33;
+      background: var(--surface-3);
       color: #ffffff;
       box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
     }
@@ -1770,8 +1879,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       position: relative;
       border: 1.5px dashed #3f3f4a;
       background: #1a1a20;
-      border-radius: 12px;
-      padding: 20px 14px;
+      border-radius: 14px;
+      padding: 22px 14px;
       text-align: center;
       cursor: pointer;
       transition: border-color 0.18s, background 0.18s;
@@ -1792,24 +1901,24 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 40px;
-      height: 40px;
-      border-radius: 10px;
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       color: var(--green-text);
-      font-size: 1.2rem;
+      font-size: 1.25rem;
       margin-bottom: 8px;
     }
     .upload-title { font-size: 0.9rem; font-weight: 600; color: var(--text); }
     .upload-sub { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
     .upload-file-pill {
       margin-top: 10px;
-      padding: 8px 10px;
+      padding: 10px 12px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 8px;
-      font-size: 0.8rem;
+      border-radius: 10px;
+      font-size: 0.82rem;
       color: #e4e4e7;
       display: flex;
       justify-content: space-between;
@@ -1817,26 +1926,26 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       gap: 8px;
     }
 
-    .switch { position: relative; display: inline-block; width: 42px; height: 24px; flex-shrink: 0; }
+    .switch { position: relative; display: inline-block; width: 46px; height: 26px; flex-shrink: 0; }
     .switch input { opacity: 0; width: 0; height: 0; }
     .slider {
       position: absolute; cursor: pointer; inset: 0;
-      background: #3f3f46; border-radius: 24px; transition: 0.2s;
+      background: #3f3f46; border-radius: 26px; transition: 0.2s;
     }
     .slider:before {
-      position: absolute; content: ""; height: 18px; width: 18px;
+      position: absolute; content: ""; height: 20px; width: 20px;
       left: 3px; bottom: 3px; background: #fff; border-radius: 50%; transition: 0.2s;
     }
     .switch input:checked + .slider { background: var(--green); }
-    .switch input:checked + .slider:before { transform: translateX(18px); }
+    .switch input:checked + .slider:before { transform: translateX(20px); }
 
     .section-title {
-      font-size: 0.75rem;
+      font-size: 0.74rem;
       text-transform: uppercase;
       letter-spacing: 0.06em;
       color: var(--muted);
-      margin: 18px 0 8px;
-      font-weight: 600;
+      margin: 0 0 8px;
+      font-weight: 700;
     }
     label.field-label {
       display: block;
@@ -1858,65 +1967,70 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .preset-btn {
       width: auto;
       margin: 0;
-      padding: 5px 10px;
-      font-size: 0.74rem;
+      padding: 7px 11px;
+      font-size: 0.76rem;
       font-weight: 500;
       background: var(--surface-2);
-      color: #d4d4d8;
+      color: #e4e4e7;
       border: 1px solid var(--border);
       border-radius: 999px;
+      min-height: 34px;
     }
-    .preset-btn:hover { background: #2e2e36; color: #fff; }
+    .preset-btn:active { transform: scale(0.97); }
+    .preset-btn:hover { background: var(--surface-3); color: #fff; }
 
     input[type="text"], input[type="tel"], input[type="number"], textarea, select {
       width: 100%;
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 10px 12px;
-      font-size: 0.94rem;
+      border-radius: 12px;
+      padding: 11px 12px;
+      font-size: 16px;
       font-family: inherit;
       outline: none;
     }
     input:focus, textarea:focus, select:focus { border-color: #52525b; }
-    textarea { min-height: 118px; resize: vertical; line-height: 1.45; }
-    textarea.compact { min-height: 68px; font-size: 0.88rem; }
+    textarea { min-height: 112px; resize: vertical; line-height: 1.45; }
+    textarea.compact { min-height: 70px; font-size: 15px; }
 
     .meta { font-size: 0.76rem; color: var(--muted); text-align: right; margin-top: 4px; }
 
     .check-row {
       display: flex;
       align-items: center;
-      gap: 8px;
-      margin-top: 10px;
-      font-size: 0.82rem;
-      color: #d4d4d8;
+      gap: 10px;
+      margin-top: 12px;
+      font-size: 0.85rem;
+      color: #e4e4e7;
       cursor: pointer;
+      min-height: 28px;
     }
-    .check-row input { width: auto; accent-color: var(--green); }
+    .check-row input { width: 18px; height: 18px; accent-color: var(--green); flex-shrink: 0; }
 
     button {
       width: 100%;
-      padding: 11px 14px;
+      min-height: 46px;
+      padding: 12px 14px;
       border: none;
-      border-radius: 10px;
+      border-radius: 12px;
       font-size: 0.94rem;
       font-weight: 600;
       cursor: pointer;
       margin-top: 12px;
-      transition: background 0.15s, opacity 0.15s;
+      transition: background 0.15s, opacity 0.15s, transform 0.1s;
     }
+    button:active:not(:disabled) { transform: scale(0.985); }
     button:disabled { opacity: 0.5; cursor: not-allowed; }
     .btn-secondary { background: #27272a; color: #f4f4f5; border: 1px solid #3f3f46; }
     .btn-secondary:hover:not(:disabled) { background: #3f3f46; }
-    .btn-primary { background: var(--green); color: #ffffff; }
+    .btn-primary { background: var(--green); color: #ffffff; box-shadow: 0 6px 16px rgba(22, 163, 74, 0.25); }
     .btn-primary:hover:not(:disabled) { background: #15803d; }
     .btn-danger { background: var(--red); color: #ffffff; }
     .btn-danger:hover:not(:disabled) { background: var(--red-hover); }
     .btn-link {
-      width: auto; margin: 0; padding: 5px 10px; font-size: 0.76rem;
-      background: transparent; color: var(--muted); border: 1px solid var(--border);
+      width: auto; min-height: 32px; margin: 0; padding: 5px 10px; font-size: 0.75rem;
+      background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 9px;
     }
     .btn-link:hover { color: var(--text); border-color: #52525b; }
 
@@ -1925,18 +2039,18 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       padding: 12px;
       background: var(--surface-2);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 12px;
     }
     .preview-label { font-size: 0.8rem; color: var(--green-text); font-weight: 600; margin-bottom: 8px; }
-    audio { width: 100%; height: 38px; filter: invert(0.9) hue-rotate(180deg); }
+    audio { width: 100%; height: 40px; filter: invert(0.9) hue-rotate(180deg); }
 
     .status-box {
-      margin-top: 16px;
+      margin-top: 14px;
       padding: 12px 14px;
       background: var(--surface-2);
       border: 1px solid var(--border);
       border-left: 3px solid #71717a;
-      border-radius: 10px;
+      border-radius: 12px;
       font-size: 0.88rem;
       color: #e4e4e7;
     }
@@ -1946,7 +2060,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .last-call-card {
       margin-top: 12px;
       padding: 12px 14px;
-      background: #1c1c21;
+      background: #1c1c22;
       border: 1px solid var(--border);
       border-radius: 12px;
     }
@@ -1976,28 +2090,74 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       gap: 10px;
       flex-wrap: wrap;
     }
-    .last-call-phone { font-size: 0.96rem; font-weight: 600; color: var(--text); }
+    .last-call-phone { font-size: 0.98rem; font-weight: 650; color: var(--text); }
     .last-call-meta { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
 
-    .divider { border: 0; border-top: 1px solid var(--border); margin: 18px 0 4px; }
+    /* Native-Style Fixed Bottom Tab Bar */
+    .bottom-nav {
+      position: fixed;
+      bottom: 0;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 100%;
+      max-width: 500px;
+      z-index: 40;
+      background: rgba(18, 18, 22, 0.94);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border-top: 1px solid var(--border);
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+      gap: 4px;
+    }
+    .nav-item {
+      margin: 0;
+      min-height: 50px;
+      padding: 6px 4px;
+      background: transparent;
+      border: none;
+      border-radius: 12px;
+      color: var(--muted);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      font-size: 0.72rem;
+      font-weight: 600;
+    }
+    .nav-item .nav-icon { font-size: 1.15rem; line-height: 1; }
+    .nav-item.active {
+      color: var(--green-text);
+      background: rgba(22, 163, 74, 0.12);
+    }
+
     .hidden { display: none !important; }
   </style>
 </head>
 <body>
-  <div class="container">
-    <div class="card">
-      <div class="header">
-        <h1>Meena Marketing Voice</h1>
-        <div class="header-actions">
-          <span id="ramPill" class="ram-pill" title="Render 512 MB Free Tier RAM usage">RAM: -- MB</span>
-          <button id="logoutBtn" class="btn-link hidden" onclick="logoutWA()">Logout</button>
+  <div class="app-shell">
+    <!-- Sticky Mobile App Header -->
+    <header class="app-header">
+      <div class="brand">
+        <div class="brand-icon">M</div>
+        <div class="brand-text">
+          <h1>Meena Marketing</h1>
+          <div class="brand-sub">WhatsApp Voice Console</div>
         </div>
       </div>
+      <div class="header-actions">
+        <span id="ramPill" class="ram-pill" title="Render 512 MB Free Tier RAM usage">RAM: -- MB</span>
+        <button id="logoutBtn" class="btn-link hidden" onclick="logoutWA()">Logout</button>
+      </div>
+    </header>
 
+    <main class="app-main">
       <div id="toastBox" class="toast hidden"></div>
 
       <!-- QR Section -->
-      <div id="qrSection">
+      <div id="qrSection" class="card">
         <span class="badge badge-warn"><span class="dot"></span><span id="connBadge">Connecting...</span></span>
         <div class="qr-box">
           <p id="qrMsg">Waiting for WhatsApp QR code...</p>
@@ -2007,7 +2167,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
       <!-- Dashboard Section -->
       <div id="dashSection" class="hidden">
-        <span class="badge badge-ok"><span class="dot"></span>Connected Successfully</span>
+        <div class="conn-bar">
+          <span class="badge badge-ok"><span class="dot"></span>Connected Successfully</span>
+          <span id="autoStatusBadge" class="badge badge-ok"><span class="dot"></span>Auto-Answer ON</span>
+        </div>
 
         <!-- Live Session Counters -->
         <div class="stats-strip">
@@ -2025,21 +2188,130 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           </div>
         </div>
 
-        <!-- Incoming Auto-Answer Box -->
-        <div class="auto-box">
-          <div class="auto-top">
-            <div>
-              <div class="auto-title">Auto-Answer Incoming Calls (Tamil)</div>
-              <div class="auto-sub" id="lastIncomingText">No incoming calls answered yet.</div>
+        <!-- TAB 1: DIALER (Outgoing Voice & Calling) -->
+        <section id="tabDialer">
+          <div class="card">
+            <div class="section-title">1. Outgoing Voice &amp; Audio</div>
+            <div class="segmented">
+              <button type="button" id="outTabTts" class="seg-btn active" onclick="switchOutgoingTab('tts')">Text to Speech</button>
+              <button type="button" id="outTabUpload" class="seg-btn" onclick="switchOutgoingTab('upload')">Upload Audio</button>
             </div>
-            <label class="switch">
-              <input type="checkbox" id="autoAnswerToggle" checked onchange="toggleAutoAnswer()" />
-              <span class="slider"></span>
-            </label>
+
+            <!-- Outgoing TTS Pane -->
+            <div id="outTtsPane">
+              <div class="row">
+                <div>
+                  <label class="field-label">TTS Engine</label>
+                  <select id="engine" onchange="updateVoices()">
+                    <option value="edge">Microsoft Edge (Natural)</option>
+                    <option value="google">Google TTS</option>
+                  </select>
+                </div>
+                <div>
+                  <label class="field-label">Voice</label>
+                  <select id="voice"></select>
+                </div>
+              </div>
+
+              <label class="field-label">Quick Presets</label>
+              <div class="preset-row">
+                <button type="button" class="preset-btn" onclick="applyPreset('promo')">Meena Promo (Tamil)</button>
+                <button type="button" class="preset-btn" onclick="applyPreset('callback')">Callback Notice</button>
+                <button type="button" class="preset-btn" onclick="applyPreset('reminder')">Payment / Order Reminder</button>
+              </div>
+
+              <label class="field-label">Message Text (Up to 15,000 chars)</label>
+              <textarea id="scriptText" maxlength="15000" placeholder="Paste your Tamil or English message here..."></textarea>
+              <div class="meta"><span id="charCount">0</span> / 15,000 characters</div>
+
+              <button id="genBtn" class="btn-secondary" onclick="generateAudio()">Generate Audio &amp; Preview</button>
+            </div>
+
+            <!-- Outgoing Upload Audio Pane -->
+            <div id="outUploadPane" class="hidden">
+              <div class="upload-zone" id="outUploadZone">
+                <input type="file" id="outAudioFile" accept="audio/*,.mp3,.m4a,.mp4,.mpeg,.wav,.ogg,.oga,.aac,.webm,.opus,.caf" onchange="onOutFileSelected(this)" />
+                <div class="upload-icon">&#127908;</div>
+                <div class="upload-title">Tap to choose an audio file from your phone</div>
+                <div class="upload-sub">MP3, M4A, MP4, WAV, OGG, AAC, CAF • Auto-compressed (max 15 MB)</div>
+              </div>
+              <div id="outFilePill" class="upload-file-pill hidden">
+                <span id="outFileName"></span>
+                <span id="outFileSize" style="color:var(--muted);"></span>
+              </div>
+              <button id="uploadOutBtn" class="btn-secondary" onclick="uploadOutgoingAudio()">Upload, Compress &amp; Preview</button>
+            </div>
+
+            <div id="previewBox" class="preview-box hidden">
+              <div id="previewLabel" class="preview-label">Audio Ready — Preview before calling</div>
+              <audio id="audioPlayer" controls></audio>
+            </div>
           </div>
 
-          <details class="sub-panel">
-            <summary>Incoming Settings, Custom Audio, Follow-Up &amp; Live Log</summary>
+          <div class="card">
+            <div class="section-title">2. Outgoing Call Settings</div>
+            <label class="field-label">Phone Number(s) — +91 auto-added for 10-digit numbers</label>
+            <textarea id="phone" class="compact" placeholder="9876543210&#10;Or paste multiple numbers (one per line or comma separated)"></textarea>
+            <div class="meta"><span id="phoneCount">0</span> valid number(s) detected</div>
+
+            <div class="row">
+              <div>
+                <label class="field-label">Repeat Per Number</label>
+                <input id="repeatCount" type="number" min="1" max="100" value="1" />
+              </div>
+              <div>
+                <label class="field-label">Delay Between Calls</label>
+                <div class="row" style="gap: 6px;">
+                  <input id="delayValue" type="number" min="0" value="10" style="flex: 0.75;" />
+                  <select id="delayUnit" style="flex: 1.25;">
+                    <option value="seconds">Seconds</option>
+                    <option value="minutes">Minutes</option>
+                    <option value="hours">Hours</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <button id="callBtn" class="btn-primary" onclick="startCalls()">Start Calling</button>
+            <button id="cancelBtn" class="btn-danger hidden" onclick="cancelCalls()">Cancel Everything</button>
+
+            <div id="statusBox" class="status-box">
+              <div id="statusText">Idle</div>
+              <div id="countdownText" class="countdown hidden"></div>
+            </div>
+
+            <!-- 5-Minute Auto-Expiring Last Called Contact Status Card -->
+            <div id="lastCallCard" class="last-call-card hidden">
+              <div class="last-call-top">
+                <span class="last-call-title">Last Called Contact</span>
+                <span id="lastCallTtl" class="last-call-ttl"></span>
+              </div>
+              <div class="last-call-grid">
+                <span id="lastCallPhone" class="last-call-phone"></span>
+                <span id="lastCallBadge" class="badge badge-ok"></span>
+              </div>
+              <div id="lastCallMeta" class="last-call-meta"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: INCOMING AUTO-ANSWER & FOLLOW-UP SETTINGS -->
+        <section id="tabIncoming" class="hidden">
+          <div class="card">
+            <div class="auto-top">
+              <div>
+                <div class="auto-title">Auto-Answer Incoming Calls (Tamil)</div>
+                <div class="auto-sub" id="lastIncomingText">No incoming calls answered yet.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="autoAnswerToggle" checked onchange="toggleAutoAnswer()" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="section-title">Incoming Greeting &amp; Follow-Up</div>
 
             <label class="field-label">Incoming Greeting Mode</label>
             <select id="incomingModeSelect" onchange="onIncomingModeChange()">
@@ -2097,117 +2369,35 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
             <label class="field-label">Follow-Up WhatsApp Text</label>
             <textarea id="followUpText" class="compact" maxlength="1000">${DEFAULT_FOLLOWUP_TEXT}</textarea>
 
-            <button id="saveIncomingBtn" class="btn-secondary" onclick="saveIncomingSettings()">Save Incoming Settings</button>
+            <button id="saveIncomingBtn" class="btn-primary" onclick="saveIncomingSettings()">Save Incoming Settings</button>
+          </div>
+        </section>
 
-            <label class="field-label">Live Incoming Call Log (Last 5 events)</label>
+        <!-- TAB 3: LIVE ACTIVITY LOG -->
+        <section id="tabActivity" class="hidden">
+          <div class="card">
+            <div class="section-title">Live Incoming Call Log (Last 5 events)</div>
             <div id="incomingLogBox" class="mini-log">Waiting for incoming call events...</div>
-          </details>
-        </div>
-
-        <!-- Section 1: Outgoing Audio Source (Mobile-App Segmented Switcher) -->
-        <div class="section-title">1. Outgoing Voice &amp; Audio</div>
-        <div class="segmented">
-          <button type="button" id="outTabTts" class="seg-btn active" onclick="switchOutgoingTab('tts')">Text to Speech</button>
-          <button type="button" id="outTabUpload" class="seg-btn" onclick="switchOutgoingTab('upload')">Upload Audio</button>
-        </div>
-
-        <!-- Outgoing TTS Pane -->
-        <div id="outTtsPane">
-          <div class="row">
-            <div>
-              <label class="field-label">TTS Engine</label>
-              <select id="engine" onchange="updateVoices()">
-                <option value="edge">Microsoft Edge (Natural)</option>
-                <option value="google">Google TTS</option>
-              </select>
-            </div>
-            <div>
-              <label class="field-label">Voice</label>
-              <select id="voice"></select>
-            </div>
           </div>
-
-          <label class="field-label">Quick Presets</label>
-          <div class="preset-row">
-            <button type="button" class="preset-btn" onclick="applyPreset('promo')">Meena Promo (Tamil)</button>
-            <button type="button" class="preset-btn" onclick="applyPreset('callback')">Callback Notice</button>
-            <button type="button" class="preset-btn" onclick="applyPreset('reminder')">Payment / Order Reminder</button>
-          </div>
-
-          <label class="field-label">Message Text (Up to 15,000 chars)</label>
-          <textarea id="scriptText" maxlength="15000" placeholder="Paste your Tamil or English message here..."></textarea>
-          <div class="meta"><span id="charCount">0</span> / 15,000 characters</div>
-
-          <button id="genBtn" class="btn-secondary" onclick="generateAudio()">Generate Audio &amp; Preview</button>
-        </div>
-
-        <!-- Outgoing Upload Audio Pane -->
-        <div id="outUploadPane" class="hidden">
-          <div class="upload-zone" id="outUploadZone">
-            <input type="file" id="outAudioFile" accept="audio/*,.mp3,.m4a,.mp4,.mpeg,.wav,.ogg,.oga,.aac,.webm,.opus,.caf" onchange="onOutFileSelected(this)" />
-            <div class="upload-icon">&#127908;</div>
-            <div class="upload-title">Tap to choose an audio file from your phone</div>
-            <div class="upload-sub">MP3, M4A, MP4, WAV, OGG, AAC, CAF • Auto-compressed (max 15 MB)</div>
-          </div>
-          <div id="outFilePill" class="upload-file-pill hidden">
-            <span id="outFileName"></span>
-            <span id="outFileSize" style="color:var(--muted);"></span>
-          </div>
-          <button id="uploadOutBtn" class="btn-secondary" onclick="uploadOutgoingAudio()">Upload, Compress &amp; Preview</button>
-        </div>
-
-        <div id="previewBox" class="preview-box hidden">
-          <div id="previewLabel" class="preview-label">Audio Ready — Preview before calling</div>
-          <audio id="audioPlayer" controls></audio>
-        </div>
-
-        <hr class="divider" />
-
-        <div class="section-title">2. Outgoing Call Settings</div>
-        <label class="field-label">Phone Number(s) — +91 auto-added for 10-digit numbers</label>
-        <textarea id="phone" class="compact" placeholder="9876543210&#10;Or paste multiple numbers (one per line or comma separated)"></textarea>
-        <div class="meta"><span id="phoneCount">0</span> valid number(s) detected</div>
-
-        <div class="row">
-          <div>
-            <label class="field-label">Repeat Per Number</label>
-            <input id="repeatCount" type="number" min="1" max="100" value="1" />
-          </div>
-          <div>
-            <label class="field-label">Delay Between Calls</label>
-            <div class="row" style="gap: 6px;">
-              <input id="delayValue" type="number" min="0" value="10" style="flex: 0.75;" />
-              <select id="delayUnit" style="flex: 1.25;">
-                <option value="seconds">Seconds</option>
-                <option value="minutes">Minutes</option>
-                <option value="hours">Hours</option>
-              </select>
-            </div>
-          </div>
-        </div>
-
-        <button id="callBtn" class="btn-primary" onclick="startCalls()">Start Calling</button>
-        <button id="cancelBtn" class="btn-danger hidden" onclick="cancelCalls()">Cancel Everything</button>
-
-        <div id="statusBox" class="status-box">
-          <div id="statusText">Idle</div>
-          <div id="countdownText" class="countdown hidden"></div>
-        </div>
-
-        <!-- 5-Minute Auto-Expiring Last Called Contact Status Card -->
-        <div id="lastCallCard" class="last-call-card hidden">
-          <div class="last-call-top">
-            <span class="last-call-title">Last Called Contact</span>
-            <span id="lastCallTtl" class="last-call-ttl"></span>
-          </div>
-          <div class="last-call-grid">
-            <span id="lastCallPhone" class="last-call-phone"></span>
-            <span id="lastCallBadge" class="badge badge-ok"></span>
-          </div>
-          <div id="lastCallMeta" class="last-call-meta"></div>
-        </div>
+        </section>
       </div>
-    </div>
+    </main>
+
+    <!-- Native-Style Bottom Navigation Bar -->
+    <nav id="bottomNav" class="bottom-nav hidden" aria-label="App Navigation">
+      <button type="button" id="navDialer" class="nav-item active" onclick="switchAppTab('dialer')">
+        <span class="nav-icon">&#128222;</span>
+        <span>Dialer</span>
+      </button>
+      <button type="button" id="navIncoming" class="nav-item" onclick="switchAppTab('incoming')">
+        <span class="nav-icon">&#127911;</span>
+        <span>Incoming</span>
+      </button>
+      <button type="button" id="navActivity" class="nav-item" onclick="switchAppTab('activity')">
+        <span class="nav-icon">&#128203;</span>
+        <span>Live Log</span>
+      </button>
+    </nav>
   </div>
 
   <script>
@@ -2228,6 +2418,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       reminder: 'வணக்கம். இது மீனா மார்க்கெட்டிங். உங்கள் ஆர்டர் மற்றும் கணக்கு விவரங்களை நினைவூட்டுவதற்காக இந்த அழைப்பு மேற்கொள்ளப்படுகிறது. ஏதேனும் சந்தேகங்கள் அல்லது விவரங்களுக்கு எங்களது அலுவலக எண்ணை தொடர்பு கொள்ளவும். மிக்க நன்றி!',
     };
 
+    let activeAppTab = 'dialer'; // 'dialer' | 'incoming' | 'activity'
     let outgoingMode = 'tts'; // 'tts' | 'upload'
     let incomingCustomMode = 'tts'; // 'tts' | 'upload'
     let nextCallTimestamp = null;
@@ -2239,6 +2430,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let settingsHydrated = false;
     let pollTimer = null;
     let toastTimer = null;
+
+    function switchAppTab(tab) {
+      activeAppTab = tab;
+      document.getElementById('tabDialer').classList.toggle('hidden', tab !== 'dialer');
+      document.getElementById('tabIncoming').classList.toggle('hidden', tab !== 'incoming');
+      document.getElementById('tabActivity').classList.toggle('hidden', tab !== 'activity');
+      document.getElementById('navDialer').classList.toggle('active', tab === 'dialer');
+      document.getElementById('navIncoming').classList.toggle('active', tab === 'incoming');
+      document.getElementById('navActivity').classList.toggle('active', tab === 'activity');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
 
     function formatSize(bytes) {
       if (!bytes) return '0 B';
@@ -2358,9 +2560,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('phoneCount').textContent = countValidPhones(e.target.value);
     });
 
+    function updateAutoAnswerBadge(enabled) {
+      const badge = document.getElementById('autoStatusBadge');
+      if (!badge) return;
+      badge.className = 'badge ' + (enabled ? 'badge-ok' : 'badge-muted');
+      badge.innerHTML = '<span class="dot"></span>' + (enabled ? 'Auto-Answer ON' : 'Auto-Answer OFF');
+    }
+
     async function toggleAutoAnswer() {
       toggleLockUntil = Date.now() + 2500;
       const enabled = document.getElementById('autoAnswerToggle').checked;
+      updateAutoAnswerBadge(enabled);
       await fetch('/api/toggle-auto-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -2637,6 +2847,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         const connected = data.connectionStatus === 'connected';
         document.getElementById('qrSection').classList.toggle('hidden', connected);
         document.getElementById('dashSection').classList.toggle('hidden', !connected);
+        document.getElementById('bottomNav').classList.toggle('hidden', !connected);
         document.getElementById('logoutBtn').classList.toggle('hidden', !connected);
 
         if (!connected) {
@@ -2658,6 +2869,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
         if (Date.now() > toggleLockUntil) {
           document.getElementById('autoAnswerToggle').checked = data.autoAnswerEnabled;
+          updateAutoAnswerBadge(data.autoAnswerEnabled);
         }
         document.getElementById('lastIncomingText').textContent = data.lastIncomingInfo;
 
