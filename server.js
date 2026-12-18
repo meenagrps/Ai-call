@@ -1,3 +1,4 @@
+
 import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
@@ -55,14 +56,18 @@ const DASHBOARD_PASSWORD = (process.env.DASHBOARD_PASSWORD || '').trim();
 const ALLOWED_AUDIO_EXTS = new Set([
   '.mp3',
   '.m4a',
+  '.mp4',
+  '.mpeg',
   '.wav',
   '.ogg',
+  '.oga',
   '.opus',
   '.aac',
   '.webm',
   '.flac',
   '.amr',
   '.3gp',
+  '.caf',
 ]);
 
 // Lightweight silent Pino-compatible logger for Baileys (prevents log-buffer RAM bloat)
@@ -118,9 +123,11 @@ let reconnectAttempts = 0;
 // Incoming Auto-Answer & Advanced Incoming Settings State
 let autoAnswerEnabled = true;
 let incomingMode = 'random'; // 'random' | 'custom'
+let customIncomingSource = 'tts'; // 'tts' | 'upload'
 let customIncomingText = '';
 let customIncomingVoice = 'ta-IN-PallaviNeural';
 let customIncomingReady = false;
+let customIncomingVersion = 0;
 let customIncomingLabel = 'Custom Greeting';
 let incomingFollowUpEnabled = false;
 let outgoingMissedFollowUpEnabled = false;
@@ -129,6 +136,13 @@ let followUpText = DEFAULT_FOLLOWUP_TEXT;
 let lastIncomingInfo = 'No incoming calls answered yet.';
 let activeIncomingCalls = 0;
 const incomingLog = []; // Capped at 5 entries (zero memory bloat)
+
+// Lightweight session counters (zero RAM overhead)
+const sessionStats = {
+  incomingAnswered: 0,
+  outgoingAnswered: 0,
+  outgoingMissed: 0,
+};
 
 // Last Called Contact Status (Auto-expires after 5 minutes; overwritten on next call)
 let lastCallSummary = null;
@@ -295,6 +309,12 @@ function streamRequestToFile(req, destPath, maxBytes = MAX_UPLOAD_BYTES) {
     });
 
     req.on('aborted', () => fail(new Error('Upload aborted by client.'), 499));
+    // Modern Node 18/20+ disconnects emit 'close' with !req.complete on dropped mobile networks
+    req.on('close', () => {
+      if (!req.complete && !settled) {
+        fail(new Error('Upload connection closed before completing.'), 499);
+      }
+    });
     req.on('error', (err) => fail(err, 500));
     out.on('error', (err) => fail(err, 500));
   });
@@ -755,6 +775,7 @@ async function handleIncomingCall(call) {
     // Accept the call now that listeners & player subscription are ready
     await call.accept();
     acceptedAt = Date.now();
+    sessionStats.incomingAnswered += 1;
     lastIncomingInfo = `Answered +${caller} (${voiceLabel}) at ${formatISTTime()}`;
     pushIncomingLog(`Accepted +${caller} (${voiceLabel}).`);
 
@@ -1074,18 +1095,22 @@ function recordLastCallSummary(fullNumber, result) {
   let statusType = 'warn';
 
   if (result.answered) {
+    sessionStats.outgoingAnswered += 1;
     statusLabel = result.completedAudio ? 'Answered (Full Message)' : 'Answered (Hung Up Early)';
     statusType = 'ok';
   } else if (result.reason === 'no_answer') {
+    sessionStats.outgoingMissed += 1;
     statusLabel = 'No Answer (Timed Out)';
     statusType = 'warn';
   } else if (result.reason === 'rejected_or_unanswered') {
+    sessionStats.outgoingMissed += 1;
     statusLabel = 'Rejected / Missed';
     statusType = 'warn';
   } else if (result.reason === 'cancelled') {
     statusLabel = 'Cancelled';
     statusType = 'muted';
   } else {
+    sessionStats.outgoingMissed += 1;
     statusLabel = 'Failed';
     statusType = 'err';
   }
@@ -1122,13 +1147,14 @@ app.get('/api/status', (req, res) => {
   const clientQrVersion = Number(req.query.qrv) || 0;
   const includeQr =
     connectionStatus === 'waiting_for_qr' && latestQR && qrVersion !== clientQrVersion;
+  const includeSettings = req.query.hydrate === '1';
 
   // Auto-expire Last Called Contact Status after 5 minutes
   if (lastCallSummary && Date.now() >= lastCallSummary.expiresAt) {
     lastCallSummary = null;
   }
 
-  res.json({
+  const payload = {
     connectionStatus,
     qr: includeQr ? latestQR : null,
     qrVersion,
@@ -1138,15 +1164,30 @@ app.get('/api/status', (req, res) => {
     autoAnswerEnabled,
     incomingMode,
     customIncomingReady,
+    customIncomingVersion,
     customIncomingLabel,
-    incomingFollowUpEnabled,
-    outgoingMissedFollowUpEnabled,
     lastIncomingInfo,
     incomingLog,
     lastCallSummary,
+    sessionStats,
     campaign: campaignState,
     memory: getMemoryStatsMB(),
-  });
+  };
+
+  // Hydrate full editable settings on initial page load so browser refresh never resets UI state
+  if (includeSettings) {
+    payload.settings = {
+      incomingMode,
+      customIncomingSource,
+      customIncomingVoice,
+      customIncomingText,
+      incomingFollowUpEnabled,
+      outgoingMissedFollowUpEnabled,
+      followUpText,
+    };
+  }
+
+  res.json(payload);
 });
 
 app.post('/api/toggle-auto-answer', (req, res) => {
@@ -1172,8 +1213,15 @@ app.post('/api/incoming-settings', async (req, res) => {
       if (!customIncomingReady) {
         return res.status(400).json({ error: 'Upload a custom incoming audio clip first.' });
       }
+      customIncomingSource = 'upload';
       incomingMode = 'custom';
-      return res.json({ ok: true, incomingMode, customIncomingReady, customIncomingLabel });
+      return res.json({
+        ok: true,
+        incomingMode,
+        customIncomingReady,
+        customIncomingVersion,
+        customIncomingLabel,
+      });
     }
 
     if (!nextCustomText) {
@@ -1198,10 +1246,18 @@ app.post('/api/incoming-settings', async (req, res) => {
       await fs.rename(CUSTOM_INCOMING_TMP_PATH, CUSTOM_INCOMING_PATH);
       customIncomingText = nextCustomText;
       customIncomingVoice = nextCustomVoice;
+      customIncomingSource = 'tts';
       customIncomingReady = true;
+      customIncomingVersion = Date.now();
       customIncomingLabel = 'Custom TTS Greeting';
       incomingMode = 'custom';
-      return res.json({ ok: true, incomingMode, customIncomingReady, customIncomingLabel });
+      return res.json({
+        ok: true,
+        incomingMode,
+        customIncomingReady,
+        customIncomingVersion,
+        customIncomingLabel,
+      });
     } catch (err) {
       await fs.unlink(CUSTOM_INCOMING_TMP_PATH).catch(() => {});
       return res.status(500).json({ error: `Failed to generate custom greeting: ${err.message}` });
@@ -1210,8 +1266,32 @@ app.post('/api/incoming-settings', async (req, res) => {
     }
   } else {
     incomingMode = 'random';
-    return res.json({ ok: true, incomingMode, customIncomingReady, customIncomingLabel });
+    return res.json({
+      ok: true,
+      incomingMode,
+      customIncomingReady,
+      customIncomingVersion,
+      customIncomingLabel,
+    });
   }
+});
+
+// Stream Custom Incoming Greeting Preview
+app.get('/api/custom-incoming-audio', async (_req, res) => {
+  if (!customIncomingReady) return res.status(404).send('No custom incoming audio ready.');
+  try {
+    await fs.access(CUSTOM_INCOMING_PATH);
+  } catch {
+    customIncomingReady = false;
+    return res.status(404).send('Custom incoming audio expired. Please regenerate or upload again.');
+  }
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(CUSTOM_INCOMING_PATH, (err) => {
+    if (err && !res.headersSent) {
+      res.status(500).send('Unable to stream custom incoming audio.');
+    }
+  });
 });
 
 // Zero-RAM Streaming Upload for Custom Incoming Greeting Audio
@@ -1223,7 +1303,7 @@ app.post('/api/upload-custom-incoming', async (req, res) => {
   const { base, ext } = parseUploadFilename(req.headers['x-file-name']);
   if (!ALLOWED_AUDIO_EXTS.has(ext)) {
     return res.status(400).json({
-      error: `Unsupported audio format (${ext}). Use MP3, M4A, WAV, OGG, AAC, or WEBM.`,
+      error: `Unsupported audio format (${ext}). Use MP3, M4A, MP4, WAV, OGG, AAC, CAF, or WEBM.`,
     });
   }
 
@@ -1238,6 +1318,8 @@ app.post('/api/upload-custom-incoming', async (req, res) => {
 
     const finalStat = await fs.stat(CUSTOM_INCOMING_PATH);
     customIncomingReady = true;
+    customIncomingSource = 'upload';
+    customIncomingVersion = Date.now();
     incomingMode = 'custom';
     customIncomingLabel = `Custom Audio (${base})`;
 
@@ -1247,6 +1329,7 @@ app.post('/api/upload-custom-incoming', async (req, res) => {
       originalSize: formatBytes(originalBytes),
       finalSize: formatBytes(finalStat.size),
       compressed,
+      customIncomingVersion,
       customIncomingLabel,
     });
   } catch (err) {
@@ -1271,7 +1354,7 @@ app.post('/api/upload-audio', async (req, res) => {
   const { base, ext } = parseUploadFilename(req.headers['x-file-name']);
   if (!ALLOWED_AUDIO_EXTS.has(ext)) {
     return res.status(400).json({
-      error: `Unsupported audio format (${ext}). Use MP3, M4A, WAV, OGG, AAC, or WEBM.`,
+      error: `Unsupported audio format (${ext}). Use MP3, M4A, MP4, WAV, OGG, AAC, CAF, or WEBM.`,
     });
   }
 
@@ -1580,6 +1663,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .badge-muted { background: #27272a; color: var(--muted); border: 1px solid var(--border); }
     .dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 
+    .stats-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-top: 12px;
+    }
+    .stat-tile {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      text-align: center;
+    }
+    .stat-val { font-size: 1rem; font-weight: 700; color: var(--text); font-variant-numeric: tabular-nums; }
+    .stat-lbl { font-size: 0.68rem; color: var(--muted); margin-top: 2px; text-transform: uppercase; letter-spacing: 0.04em; }
+
     .toast {
       margin-top: 12px;
       padding: 10px 12px;
@@ -1600,7 +1699,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .qr-box img { background: #ffffff; padding: 12px; border-radius: 14px; max-width: 240px; width: 100%; }
 
     .auto-box {
-      margin-top: 14px;
+      margin-top: 12px;
       padding: 12px 14px;
       background: var(--surface-2);
       border: 1px solid var(--border);
@@ -1910,6 +2009,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div id="dashSection" class="hidden">
         <span class="badge badge-ok"><span class="dot"></span>Connected Successfully</span>
 
+        <!-- Live Session Counters -->
+        <div class="stats-strip">
+          <div class="stat-tile">
+            <div class="stat-val" id="statInAns">0</div>
+            <div class="stat-lbl">In Answered</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-val" id="statOutAns">0</div>
+            <div class="stat-lbl">Out Answered</div>
+          </div>
+          <div class="stat-tile">
+            <div class="stat-val" id="statOutMiss">0</div>
+            <div class="stat-lbl">Out Missed</div>
+          </div>
+        </div>
+
         <!-- Incoming Auto-Answer Box -->
         <div class="auto-box">
           <div class="auto-top">
@@ -1952,16 +2067,21 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
               <div id="inCustomUploadPane" class="hidden">
                 <div class="upload-zone" id="inUploadZone">
-                  <input type="file" id="inAudioFile" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.webm,.opus" onchange="onInFileSelected(this)" />
+                  <input type="file" id="inAudioFile" accept="audio/*,.mp3,.m4a,.mp4,.mpeg,.wav,.ogg,.oga,.aac,.webm,.opus,.caf" onchange="onInFileSelected(this)" />
                   <div class="upload-icon">&#9835;</div>
                   <div class="upload-title">Tap to select incoming greeting audio</div>
-                  <div class="upload-sub">MP3, M4A, WAV, OGG, AAC • Auto-compressed for VoIP (max 15 MB)</div>
+                  <div class="upload-sub">MP3, M4A, MP4, WAV, OGG, AAC, CAF • Auto-compressed (max 15 MB)</div>
                 </div>
                 <div id="inFilePill" class="upload-file-pill hidden">
                   <span id="inFileName"></span>
                   <span id="inFileSize" style="color:var(--muted);"></span>
                 </div>
                 <button type="button" id="inUploadBtn" class="btn-secondary" onclick="uploadCustomIncomingAudio()">Upload &amp; Activate Incoming Audio</button>
+              </div>
+
+              <div id="inPreviewBox" class="preview-box hidden" style="margin-top:10px;">
+                <div id="inPreviewLabel" class="preview-label">Custom Incoming Audio Ready</div>
+                <audio id="inAudioPlayer" controls></audio>
               </div>
             </div>
 
@@ -2024,10 +2144,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <!-- Outgoing Upload Audio Pane -->
         <div id="outUploadPane" class="hidden">
           <div class="upload-zone" id="outUploadZone">
-            <input type="file" id="outAudioFile" accept="audio/*,.mp3,.m4a,.wav,.ogg,.aac,.webm,.opus" onchange="onOutFileSelected(this)" />
+            <input type="file" id="outAudioFile" accept="audio/*,.mp3,.m4a,.mp4,.mpeg,.wav,.ogg,.oga,.aac,.webm,.opus,.caf" onchange="onOutFileSelected(this)" />
             <div class="upload-icon">&#127908;</div>
             <div class="upload-title">Tap to choose an audio file from your phone</div>
-            <div class="upload-sub">MP3, M4A, WAV, OGG, AAC, Voice Recorder • Auto-compressed (max 15 MB)</div>
+            <div class="upload-sub">MP3, M4A, MP4, WAV, OGG, AAC, CAF • Auto-compressed (max 15 MB)</div>
           </div>
           <div id="outFilePill" class="upload-file-pill hidden">
             <span id="outFileName"></span>
@@ -2112,9 +2232,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let incomingCustomMode = 'tts'; // 'tts' | 'upload'
     let nextCallTimestamp = null;
     let lastAudioVersion = 0;
+    let lastCustomInVersion = 0;
     let lastQrVersion = 0;
     let lastCallExpiresAt = null;
     let toggleLockUntil = 0;
+    let settingsHydrated = false;
     let pollTimer = null;
     let toastTimer = null;
 
@@ -2149,6 +2271,25 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('inCustomUploadPane').classList.toggle('hidden', mode !== 'upload');
     }
 
+    function bindDropZone(zoneId, inputId, onSelect) {
+      const zone = document.getElementById(zoneId);
+      const input = document.getElementById(inputId);
+      if (!zone || !input) return;
+      zone.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        zone.classList.add('dragover');
+      });
+      zone.addEventListener('dragleave', () => zone.classList.remove('dragover'));
+      zone.addEventListener('drop', (e) => {
+        e.preventDefault();
+        zone.classList.remove('dragover');
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          input.files = e.dataTransfer.files;
+          onSelect(input);
+        }
+      });
+    }
+
     function onOutFileSelected(input) {
       const file = input.files && input.files[0];
       const pill = document.getElementById('outFilePill');
@@ -2172,6 +2313,9 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('inFileSize').textContent = formatSize(file.size);
       pill.classList.remove('hidden');
     }
+
+    bindDropZone('outUploadZone', 'outAudioFile', onOutFileSelected);
+    bindDropZone('inUploadZone', 'inAudioFile', onInFileSelected);
 
     function updateVoices() {
       const engine = document.getElementById('engine').value;
@@ -2286,6 +2430,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Upload failed');
+
+        if (data.customIncomingVersion) {
+          lastCustomInVersion = data.customIncomingVersion;
+          const inPlayer = document.getElementById('inAudioPlayer');
+          inPlayer.src = '/api/custom-incoming-audio?v=' + data.customIncomingVersion;
+          inPlayer.load();
+          document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
+          document.getElementById('inPreviewBox').classList.remove('hidden');
+        }
         showToast(
           data.compressed
             ? \`Incoming audio active! (\${data.originalSize} → \${data.finalSize})\`
@@ -2320,6 +2473,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.error || 'Could not save settings');
+
+        if (data.customIncomingReady && data.customIncomingVersion) {
+          lastCustomInVersion = data.customIncomingVersion;
+          const inPlayer = document.getElementById('inAudioPlayer');
+          inPlayer.src = '/api/custom-incoming-audio?v=' + data.customIncomingVersion;
+          inPlayer.load();
+          document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
+          document.getElementById('inPreviewBox').classList.remove('hidden');
+        }
         showToast('Incoming & follow-up settings saved.', true);
       } catch (err) {
         showToast(err.message);
@@ -2434,15 +2596,42 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     async function pollStatus() {
       let isActive = false;
       try {
-        const res = await fetch('/api/status?qrv=' + lastQrVersion);
+        const url = '/api/status?qrv=' + lastQrVersion + (settingsHydrated ? '' : '&hydrate=1');
+        const res = await fetch(url);
         if (!res.ok) throw new Error('status error');
         const data = await res.json();
+
+        // Hydrate server-saved settings once on page load so refresh never resets UI state
+        if (!settingsHydrated && data.settings) {
+          settingsHydrated = true;
+          const s = data.settings;
+          document.getElementById('incomingModeSelect').value = s.incomingMode || 'random';
+          onIncomingModeChange();
+          switchIncomingCustomTab(s.customIncomingSource === 'upload' ? 'upload' : 'tts');
+          if (s.customIncomingVoice) {
+            document.getElementById('customIncomingVoice').value = s.customIncomingVoice;
+          }
+          if (typeof s.customIncomingText === 'string') {
+            document.getElementById('customIncomingText').value = s.customIncomingText;
+          }
+          document.getElementById('incomingFollowUpCheck').checked = Boolean(s.incomingFollowUpEnabled);
+          document.getElementById('outgoingMissedFollowUpCheck').checked = Boolean(s.outgoingMissedFollowUpEnabled);
+          if (s.followUpText) {
+            document.getElementById('followUpText').value = s.followUpText;
+          }
+        }
 
         if (data.memory) {
           const pill = document.getElementById('ramPill');
           const rss = data.memory.rssMB;
           pill.textContent = \`RAM: \${rss} / \${data.memory.limitMB} MB\`;
           pill.className = 'ram-pill' + (rss >= 420 ? ' high' : rss >= 340 ? ' warn' : '');
+        }
+
+        if (data.sessionStats) {
+          document.getElementById('statInAns').textContent = data.sessionStats.incomingAnswered || 0;
+          document.getElementById('statOutAns').textContent = data.sessionStats.outgoingAnswered || 0;
+          document.getElementById('statOutMiss').textContent = data.sessionStats.outgoingMissed || 0;
         }
 
         const connected = data.connectionStatus === 'connected';
@@ -2477,6 +2666,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           logBox.textContent = data.incomingLog.join('\\n');
         }
 
+        if (data.customIncomingReady && data.customIncomingVersion && data.customIncomingVersion !== lastCustomInVersion) {
+          lastCustomInVersion = data.customIncomingVersion;
+          const inPlayer = document.getElementById('inAudioPlayer');
+          inPlayer.src = '/api/custom-incoming-audio?v=' + data.customIncomingVersion;
+          document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
+          document.getElementById('inPreviewBox').classList.remove('hidden');
+        }
+
         if (data.audioReady && data.audioVersion !== lastAudioVersion) {
           lastAudioVersion = data.audioVersion;
           const player = document.getElementById('audioPlayer');
@@ -2507,7 +2704,11 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           document.getElementById('lastCallPhone').textContent = lc.phone;
           const badge = document.getElementById('lastCallBadge');
           badge.className = 'badge badge-' + (lc.statusType || 'muted');
-          badge.innerHTML = '<span class="dot"></span>' + lc.statusLabel;
+          badge.innerHTML = '';
+          const dot = document.createElement('span');
+          dot.className = 'dot';
+          badge.appendChild(dot);
+          badge.appendChild(document.createTextNode(lc.statusLabel));
           const listenText = lc.answered
             ? \`Listened: \${lc.listenedSec}s\`
             : 'Listened: 0s';
