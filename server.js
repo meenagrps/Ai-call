@@ -1,4 +1,3 @@
-
 import dns from 'node:dns';
 import fs from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
@@ -53,6 +52,7 @@ const LAST_CALL_TTL_MS = 5 * 60 * 1000; // 5-minute retention for Last Called Co
 const RECONNECT_BASE_MS = 3_000;
 const RECONNECT_MAX_MS = 30_000;
 const DASHBOARD_PASSWORD = (process.env.DASHBOARD_PASSWORD || '').trim();
+const PREWARM_STEP_DELAY_MS = 1_500; // Sequential low-RAM stagger between cached greetings
 
 const ALLOWED_AUDIO_EXTS = new Set([
   '.mp3',
@@ -108,6 +108,97 @@ const DEFAULT_FOLLOWUP_TEXT =
   'வணக்கம்! மீனா மார்க்கெட்டிங்கிற்கு அழைத்தமைக்கு நன்றி. எங்களது குழுவினர் விரைவில் உங்களை தொடர்பு கொள்வார்கள்.';
 
 // ---------------------------------------------------------------------------
+// Pre-allocated Self-Hosted PWA Assets (Zero external links, <10 KB total RAM)
+// ---------------------------------------------------------------------------
+const PWA_ICON_192_BUF = Buffer.from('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', 'base64');
+const PWA_ICON_512_BUF = Buffer.from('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', 'base64');
+
+const PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#16a34a"/>
+      <stop offset="100%" stop-color="#15803d"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#g)"/>
+  <path d="M112 388V126h52l92 146 92-146h52v262h-50V212l-74 116h-40l-74-116v176z" fill="#ffffff"/>
+  <circle cx="384" cy="384" r="82" fill="#0b0b0e" stroke="#ffffff" stroke-width="10"/>
+  <path d="M352 356c0 38 30 68 68 68 6 0 12-4 14-10l4-14c1-5-1-10-6-12l-16-7c-4-2-9-1-12 3l-6 7c-13-6-23-16-29-29l7-6c4-3 5-8 3-12l-7-16c-2-5-7-7-12-6l-14 4c-6 2-10 8-10 14z" fill="#4ade80"/>
+</svg>`;
+
+const PWA_MANIFEST_JSON = JSON.stringify({
+  name: 'Meena Marketing — WhatsApp Voice',
+  short_name: 'Meena Voice',
+  description: 'Meena Marketing WhatsApp Voice Console & Auto-Answer',
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  orientation: 'portrait',
+  theme_color: '#0b0b0e',
+  background_color: '#0b0b0e',
+  icons: [
+    { src: '/icon-192.png', sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
+    { src: '/icon-512.png', sizes: '512x512', type: 'image/png', purpose: 'any maskable' },
+    { src: '/icon.svg', sizes: 'any', type: 'image/svg+xml', purpose: 'any' },
+  ],
+});
+
+const PWA_SW_JS = `const CACHE_NAME = 'meena-voice-pwa-v1';
+const STATIC_ASSETS = ['/manifest.webmanifest', '/icon-192.png', '/icon-512.png', '/icon.svg'];
+
+self.addEventListener('install', (event) => {
+  event.waitUntil(
+    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS)).catch(() => {})
+  );
+  self.skipWaiting();
+});
+
+self.addEventListener('activate', (event) => {
+  event.waitUntil(
+    caches.keys().then((keys) =>
+      Promise.all(keys.filter((k) => k !== CACHE_NAME).map((k) => caches.delete(k)))
+    )
+  );
+  self.clients.claim();
+});
+
+self.addEventListener('fetch', (event) => {
+  const req = event.request;
+  if (req.method !== 'GET') return;
+  const url = new URL(req.url);
+  if (url.origin !== self.location.origin) return;
+  // Never cache live API calls or health checks
+  if (url.pathname.startsWith('/api/') || url.pathname === '/health') return;
+
+  if (STATIC_ASSETS.includes(url.pathname)) {
+    event.respondWith(
+      caches.match(req).then((cached) => cached || fetch(req))
+    );
+    return;
+  }
+
+  // Network-first for dashboard HTML so updates appear immediately
+  event.respondWith(
+    fetch(req).catch(() =>
+      caches.match(req).then((cached) => cached || new Response('Offline — check your internet connection.', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+      }))
+    )
+  );
+});
+`;
+
+const PUBLIC_PWA_PATHS = new Set([
+  '/health',
+  '/manifest.webmanifest',
+  '/sw.js',
+  '/icon-192.png',
+  '/icon-512.png',
+  '/icon.svg',
+]);
+
+// ---------------------------------------------------------------------------
 // Runtime State
 // ---------------------------------------------------------------------------
 let sock = null;
@@ -136,6 +227,8 @@ let followUpText = DEFAULT_FOLLOWUP_TEXT;
 
 let lastIncomingInfo = 'No incoming calls answered yet.';
 let activeIncomingCalls = 0;
+let lastIncomingMsgIndex = -1; // Prevents repeating the same greeting on consecutive calls
+let isWarmingSingleIncoming = false; // Ensures at most 1 background TTS stream runs at a time
 const incomingLog = []; // Capped at 5 entries (zero memory bloat)
 
 // Lightweight session counters (zero RAM overhead)
@@ -182,7 +275,7 @@ app.use(express.json({ limit: '256kb' }));
 // Optional HTTP Basic Auth when DASHBOARD_PASSWORD env var is set on Render
 if (DASHBOARD_PASSWORD) {
   app.use((req, res, next) => {
-    if (req.path === '/health') return next();
+    if (PUBLIC_PWA_PATHS.has(req.path)) return next();
     const header = req.headers.authorization || '';
     if (header.startsWith('Basic ')) {
       const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
@@ -566,38 +659,91 @@ async function getOrCreateIncomingAudio(msgIndex, voiceIndex) {
   try {
     const stat = await fs.stat(cacheFile);
     if (stat.size > 100) {
-      return { filePath: cacheFile, voiceLabel: voiceObj.label };
+      return {
+        filePath: cacheFile,
+        voiceLabel: `${voiceObj.label} #${msgIndex + 1}`,
+        msgIndex,
+        voiceIndex,
+      };
     }
   } catch {
     // Cache miss — generate once and store in /tmp
   }
 
   const tempWrite = `${cacheFile}.${Date.now()}.tmp`;
-  let usedVoiceLabel = voiceObj.label;
+  let usedVoiceLabel = `${voiceObj.label} #${msgIndex + 1}`;
 
   try {
     await generateEdgeTTSToFile(msg, voiceObj.voice, tempWrite);
   } catch {
     await generateGoogleTTSToFile(msg, 'ta', tempWrite);
-    usedVoiceLabel = 'Google Tamil (Fallback)';
+    usedVoiceLabel = `Google Tamil #${msgIndex + 1}`;
   }
 
   await fs.rename(tempWrite, cacheFile);
-  return { filePath: cacheFile, voiceLabel: usedVoiceLabel };
+  return { filePath: cacheFile, voiceLabel: usedVoiceLabel, msgIndex, voiceIndex };
 }
 
-// Pre-warm 2 incoming Tamil greetings at startup so incoming calls accept & speak immediately
+// Pre-warm all 10 Tamil greetings strictly ONE AT A TIME on disk (~400 KB /tmp, 0 MB RAM spike)
 async function prewarmIncomingCache() {
-  try {
-    await getOrCreateIncomingAudio(0, 0);
-    await getOrCreateIncomingAudio(1, 1);
-    console.log('[Cache] Pre-warmed 2 Tamil incoming greetings in /tmp.');
-  } catch (err) {
-    console.error('[Cache Pre-warm Warning]', err?.message || err);
+  let warmedCount = 0;
+  for (let mIdx = 0; mIdx < INCOMING_TAMIL_MESSAGES.length; mIdx++) {
+    if (isShuttingDown) break;
+    const vIdx = mIdx % INCOMING_TAMIL_VOICES.length;
+    try {
+      await getOrCreateIncomingAudio(mIdx, vIdx);
+      warmedCount += 1;
+    } catch (err) {
+      console.error(`[Cache Pre-warm #${mIdx + 1} Warning]`, err?.message || err);
+    }
+    if (mIdx + 1 < INCOMING_TAMIL_MESSAGES.length && !isShuttingDown) {
+      await new Promise((r) => setTimeout(r, PREWARM_STEP_DELAY_MS));
+    }
   }
+  console.log(`[Cache] Pre-warmed ${warmedCount}/${INCOMING_TAMIL_MESSAGES.length} Tamil incoming greetings in /tmp.`);
 }
 
-// Pick an already-cached incoming file instantly if available, otherwise generate on demand
+// Scan /tmp/meena-voice/incoming_cache for ready MP3 files without holding audio in RAM
+async function listCachedIncomingFiles() {
+  const ready = [];
+  try {
+    const entries = await fs.readdir(INCOMING_CACHE_DIR);
+    for (const name of entries) {
+      const match = /^msg_(\d+)_v_(\d+)\.mp3$/.exec(name);
+      if (!match) continue;
+      const mIdx = Number(match[1]);
+      const vIdx = Number(match[2]);
+      if (mIdx < 0 || mIdx >= INCOMING_TAMIL_MESSAGES.length) continue;
+      if (vIdx < 0 || vIdx >= INCOMING_TAMIL_VOICES.length) continue;
+      const fullPath = path.join(INCOMING_CACHE_DIR, name);
+      try {
+        const stat = await fs.stat(fullPath);
+        if (stat.size > 100) {
+          ready.push({
+            filePath: fullPath,
+            msgIndex: mIdx,
+            voiceIndex: vIdx,
+            voiceLabel: `${INCOMING_TAMIL_VOICES[vIdx].label} #${mIdx + 1}`,
+          });
+        }
+      } catch {}
+    }
+  } catch {}
+  return ready;
+}
+
+// Background-warm one random uncached variant at a time (strict single-stream RAM guard)
+function warmOneVariantInBackground(msgIndex, voiceIndex) {
+  if (isWarmingSingleIncoming || isShuttingDown) return;
+  isWarmingSingleIncoming = true;
+  getOrCreateIncomingAudio(msgIndex, voiceIndex)
+    .catch(() => {})
+    .finally(() => {
+      isWarmingSingleIncoming = false;
+    });
+}
+
+// Pick a true random cached incoming greeting (never repeating the last message twice in a row)
 async function resolveIncomingAudioFast() {
   if (incomingMode === 'custom' && customIncomingReady) {
     try {
@@ -610,33 +756,33 @@ async function resolveIncomingAudioFast() {
     }
   }
 
-  const msgIndex = Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length);
-  const voiceIndex = Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length);
-  const targetCache = path.join(INCOMING_CACHE_DIR, `msg_${msgIndex}_v_${voiceIndex}.mp3`);
+  const cachedList = await listCachedIncomingFiles();
+  if (cachedList.length > 0) {
+    // Exclude the immediately previous message index when other messages are ready
+    const distinctPool = cachedList.filter((item) => item.msgIndex !== lastIncomingMsgIndex);
+    const pool = distinctPool.length > 0 ? distinctPool : cachedList;
+    const picked = pool[Math.floor(Math.random() * pool.length)];
+    lastIncomingMsgIndex = picked.msgIndex;
 
-  try {
-    const stat = await fs.stat(targetCache);
-    if (stat.size > 100) {
-      return { filePath: targetCache, voiceLabel: INCOMING_TAMIL_VOICES[voiceIndex].label };
+    // Lazily diversify voice variants on disk (at most 1 at a time in background)
+    if (cachedList.length < INCOMING_TAMIL_MESSAGES.length * INCOMING_TAMIL_VOICES.length) {
+      const altMsg = Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length);
+      const altVoice = Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length);
+      warmOneVariantInBackground(altMsg, altVoice);
     }
-  } catch {
-    // Not cached yet — warm requested one in background and use pre-warmed greeting immediately
-    getOrCreateIncomingAudio(msgIndex, voiceIndex).catch(() => {});
-    for (const [mIdx, vIdx] of [
-      [0, 0],
-      [1, 1],
-    ]) {
-      const fallbackPath = path.join(INCOMING_CACHE_DIR, `msg_${mIdx}_v_${vIdx}.mp3`);
-      try {
-        const stat = await fs.stat(fallbackPath);
-        if (stat.size > 100) {
-          return { filePath: fallbackPath, voiceLabel: INCOMING_TAMIL_VOICES[vIdx].label };
-        }
-      } catch {}
-    }
+
+    return { filePath: picked.filePath, voiceLabel: picked.voiceLabel };
   }
 
-  return getOrCreateIncomingAudio(msgIndex, voiceIndex);
+  // Cold-start fallback if call arrives before first pre-warm file completes
+  let msgIndex = Math.floor(Math.random() * INCOMING_TAMIL_MESSAGES.length);
+  if (msgIndex === lastIncomingMsgIndex && INCOMING_TAMIL_MESSAGES.length > 1) {
+    msgIndex = (msgIndex + 1) % INCOMING_TAMIL_MESSAGES.length;
+  }
+  const voiceIndex = Math.floor(Math.random() * INCOMING_TAMIL_VOICES.length);
+  const generated = await getOrCreateIncomingAudio(msgIndex, voiceIndex);
+  lastIncomingMsgIndex = msgIndex;
+  return generated;
 }
 
 // 5. Handle Incoming Call (baileys-voip v7.2+ IncomingCall offer -> accept() -> Call)
@@ -1178,6 +1324,40 @@ function recordLastCallSummary(fullNumber, result) {
 }
 
 // ---------------------------------------------------------------------------
+// PWA Static Endpoints (Zero disk I/O, <10 KB total RAM)
+// ---------------------------------------------------------------------------
+app.get('/manifest.webmanifest', (_req, res) => {
+  res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.send(PWA_MANIFEST_JSON);
+});
+
+app.get('/sw.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Service-Worker-Allowed', '/');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.send(PWA_SW_JS);
+});
+
+app.get('/icon-192.png', (_req, res) => {
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(PWA_ICON_192_BUF);
+});
+
+app.get('/icon-512.png', (_req, res) => {
+  res.setHeader('Content-Type', 'image/png');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(PWA_ICON_512_BUF);
+});
+
+app.get('/icon.svg', (_req, res) => {
+  res.setHeader('Content-Type', 'image/svg+xml; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send(PWA_ICON_SVG);
+});
+
+// ---------------------------------------------------------------------------
 // API Endpoints
 // ---------------------------------------------------------------------------
 // Lightweight health endpoint for Render Health Checks & uptime monitors
@@ -1635,10 +1815,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
-  <meta name="theme-color" content="#0f0f12" />
+  <meta name="theme-color" content="#0b0b0e" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Meena Voice" />
   <meta name="mobile-web-app-capable" content="yes" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <title>Meena Marketing — WhatsApp Voice</title>
   <style>
     :root {
@@ -1684,14 +1869,12 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       position: relative;
     }
 
-    /* Sticky Native-Style Mobile App Top Bar */
+    /* Sticky Native-Style Mobile App Top Bar (Unified #0b0b0e with Android status bar) */
     .app-header {
       position: sticky;
       top: 0;
       z-index: 30;
-      background: rgba(11, 11, 14, 0.88);
-      backdrop-filter: blur(14px);
-      -webkit-backdrop-filter: blur(14px);
+      background: #0b0b0e;
       border-bottom: 1px solid var(--border);
       padding: calc(12px + env(safe-area-inset-top)) 16px 12px;
       display: flex;
@@ -1706,8 +1889,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       min-width: 0;
     }
     .brand-icon {
-      width: 34px;
-      height: 34px;
+      width: 36px;
+      height: 36px;
       border-radius: 10px;
       background: linear-gradient(135deg, #16a34a, #15803d);
       color: #fff;
@@ -1717,7 +1900,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       font-weight: 700;
       font-size: 0.95rem;
       flex-shrink: 0;
+      position: relative;
       box-shadow: 0 4px 12px rgba(22, 163, 74, 0.28);
+      overflow: hidden;
+    }
+    .brand-icon svg {
+      width: 100%;
+      height: 100%;
+      display: block;
     }
     .brand-text { min-width: 0; }
     .brand-text h1 {
@@ -1734,7 +1924,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       color: var(--muted);
       margin-top: 1px;
     }
-    .header-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+    .header-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
     .ram-pill {
       font-size: 0.7rem;
       color: var(--muted);
@@ -1747,6 +1937,22 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
     .ram-pill.warn { color: var(--amber-text); border-color: rgba(250, 204, 21, 0.35); }
     .ram-pill.high { color: var(--red-text); border-color: rgba(248, 113, 113, 0.4); }
+    .btn-install {
+      width: auto;
+      min-height: 30px;
+      margin: 0;
+      padding: 4px 10px;
+      font-size: 0.73rem;
+      font-weight: 600;
+      background: var(--green-bg);
+      color: var(--green-text);
+      border: 1px solid rgba(74, 222, 128, 0.3);
+      border-radius: 999px;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .btn-install:hover { background: rgba(22, 163, 74, 0.24); }
 
     /* Main Scrollable Content Area */
     .app-main {
@@ -1994,6 +2200,266 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     textarea { min-height: 112px; resize: vertical; line-height: 1.45; }
     textarea.compact { min-height: 70px; font-size: 15px; }
 
+    /* Professional Mobile Recipient Composer (Input + Plus + Contacts Icon Side-by-Side) */
+    .recipients-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin: 10px 0 8px;
+    }
+    .recipients-title-wrap {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .recipients-label {
+      font-size: 0.84rem;
+      color: #d4d4d8;
+      font-weight: 600;
+    }
+    .count-pill {
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      font-variant-numeric: tabular-nums;
+    }
+    .count-pill.has-items {
+      background: var(--green-bg);
+      color: var(--green-text);
+      border-color: rgba(74, 222, 128, 0.25);
+    }
+    .recipients-tools {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .mini-text-btn {
+      width: auto;
+      min-height: 28px;
+      margin: 0;
+      padding: 4px 8px;
+      font-size: 0.74rem;
+      font-weight: 600;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: 8px;
+    }
+    .mini-text-btn:hover { color: var(--text); background: var(--surface-2); }
+    .mini-text-btn.danger { color: var(--red-text); }
+    .mini-text-btn.danger:hover { background: var(--red-bg); }
+
+    .recipient-bar {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 5px 6px 5px 12px;
+      transition: border-color 0.18s, box-shadow 0.18s;
+    }
+    .recipient-bar:focus-within {
+      border-color: rgba(74, 222, 128, 0.55);
+      box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.14);
+    }
+    .recipient-bar input[type="tel"] {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: none;
+      padding: 8px 4px 8px 0;
+      font-size: 16px;
+      color: var(--text);
+    }
+    .recipient-bar input[type="tel"]:focus { border: none; }
+    .bar-icon-btn {
+      width: 40px;
+      height: 40px;
+      min-height: 40px;
+      margin: 0;
+      padding: 0;
+      border-radius: 10px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      transition: background 0.15s, transform 0.1s, color 0.15s;
+    }
+    .bar-icon-btn svg { width: 20px; height: 20px; display: block; }
+    .bar-icon-btn.add-btn {
+      background: var(--green);
+      color: #ffffff;
+      box-shadow: 0 3px 10px rgba(22, 163, 74, 0.28);
+    }
+    .bar-icon-btn.add-btn:hover:not(:disabled) { background: #15803d; }
+    .bar-icon-btn.contact-btn {
+      background: var(--surface-3);
+      color: var(--green-text);
+      border: 1px solid rgba(74, 222, 128, 0.24);
+    }
+    .bar-icon-btn.contact-btn:hover:not(:disabled) {
+      background: rgba(22, 163, 74, 0.2);
+      color: #ffffff;
+    }
+
+    .recipient-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .contact-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: #1c1c23;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 6px 8px 6px 7px;
+      max-width: 100%;
+      animation: chipIn 0.16s ease-out;
+    }
+    @keyframes chipIn {
+      from { opacity: 0; transform: scale(0.94); }
+      to { opacity: 1; transform: scale(1); }
+    }
+    .chip-avatar {
+      width: 28px;
+      height: 28px;
+      border-radius: 9px;
+      background: var(--green-bg);
+      color: var(--green-text);
+      border: 1px solid rgba(74, 222, 128, 0.22);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 0.76rem;
+      font-weight: 700;
+      flex-shrink: 0;
+    }
+    .chip-info {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      line-height: 1.2;
+    }
+    .chip-name {
+      font-size: 0.79rem;
+      font-weight: 600;
+      color: var(--text);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 160px;
+    }
+    .chip-num {
+      font-size: 0.73rem;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+    .chip-num.primary {
+      font-size: 0.81rem;
+      color: var(--text);
+      font-weight: 500;
+    }
+    .chip-remove {
+      width: 24px;
+      height: 24px;
+      min-height: 24px;
+      margin: 0;
+      padding: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1rem;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .chip-remove:hover { background: var(--red-bg); color: var(--red-text); }
+
+    .bulk-drawer {
+      margin-top: 10px;
+      padding: 10px;
+      background: #121217;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+    }
+    .bulk-drawer-actions {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .bulk-drawer-actions button {
+      margin-top: 0;
+      min-height: 38px;
+      padding: 8px 10px;
+      font-size: 0.82rem;
+    }
+
+    /* Native-Style Bottom Sheet for Multi-Number Contacts */
+    .sheet-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(0, 0, 0, 0.65);
+      backdrop-filter: blur(4px);
+      -webkit-backdrop-filter: blur(4px);
+      display: flex;
+      align-items: flex-end;
+      justify-content: center;
+    }
+    .bottom-sheet {
+      width: 100%;
+      max-width: 500px;
+      background: #16161b;
+      border-top: 1px solid var(--border);
+      border-radius: 20px 20px 0 0;
+      padding: 12px 16px calc(18px + env(safe-area-inset-bottom));
+      box-shadow: 0 -12px 32px rgba(0, 0, 0, 0.55);
+      animation: sheetUp 0.2s ease-out;
+    }
+    @keyframes sheetUp {
+      from { transform: translateY(28px); opacity: 0.4; }
+      to { transform: translateY(0); opacity: 1; }
+    }
+    .sheet-handle {
+      width: 38px;
+      height: 4px;
+      border-radius: 999px;
+      background: #3f3f4a;
+      margin: 0 auto 12px;
+    }
+    .sheet-title { font-size: 0.96rem; font-weight: 700; color: var(--text); }
+    .sheet-sub { font-size: 0.78rem; color: var(--muted); margin-top: 3px; margin-bottom: 12px; }
+    .sheet-list { display: flex; flex-direction: column; gap: 8px; max-height: 45dvh; overflow-y: auto; }
+    .sheet-option {
+      margin: 0;
+      min-height: 46px;
+      padding: 10px 14px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      color: var(--text);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 0.9rem;
+      font-weight: 500;
+      text-align: left;
+    }
+    .sheet-option:hover { border-color: var(--green-text); background: rgba(22, 163, 74, 0.1); }
+    .sheet-option span.add-tag { font-size: 0.75rem; color: var(--green-text); font-weight: 600; }
+
     .meta { font-size: 0.76rem; color: var(--muted); text-align: right; margin-top: 4px; }
 
     .check-row {
@@ -2029,7 +2495,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .btn-danger { background: var(--red); color: #ffffff; }
     .btn-danger:hover:not(:disabled) { background: var(--red-hover); }
     .btn-link {
-      width: auto; min-height: 32px; margin: 0; padding: 5px 10px; font-size: 0.75rem;
+      width: auto; min-height: 30px; margin: 0; padding: 4px 10px; font-size: 0.74rem;
       background: transparent; color: var(--muted); border: 1px solid var(--border); border-radius: 9px;
     }
     .btn-link:hover { color: var(--text); border-color: #52525b; }
@@ -2093,7 +2559,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     .last-call-phone { font-size: 0.98rem; font-weight: 650; color: var(--text); }
     .last-call-meta { font-size: 0.78rem; color: var(--muted); margin-top: 4px; }
 
-    /* Native-Style Fixed Bottom Tab Bar */
+    /* Native-Style Fixed Bottom Tab Bar (Unified #0b0b0e with Android gesture bar) */
     .bottom-nav {
       position: fixed;
       bottom: 0;
@@ -2102,9 +2568,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       width: 100%;
       max-width: 500px;
       z-index: 40;
-      background: rgba(18, 18, 22, 0.94);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
+      background: #0b0b0e;
       border-top: 1px solid var(--border);
       display: grid;
       grid-template-columns: repeat(3, 1fr);
@@ -2141,13 +2605,27 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     <!-- Sticky Mobile App Header -->
     <header class="app-header">
       <div class="brand">
-        <div class="brand-icon">M</div>
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+            <defs>
+              <linearGradient id="hdrG" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#16a34a"/>
+                <stop offset="100%" stop-color="#15803d"/>
+              </linearGradient>
+            </defs>
+            <rect width="512" height="512" fill="url(#hdrG)"/>
+            <path d="M112 388V126h52l92 146 92-146h52v262h-50V212l-74 116h-40l-74-116v176z" fill="#ffffff"/>
+            <circle cx="384" cy="384" r="82" fill="#0b0b0e" stroke="#ffffff" stroke-width="14"/>
+            <path d="M352 356c0 38 30 68 68 68 6 0 12-4 14-10l4-14c1-5-1-10-6-12l-16-7c-4-2-9-1-12 3l-6 7c-13-6-23-16-29-29l7-6c4-3 5-8 3-12l-7-16c-2-5-7-7-12-6l-14 4c-6 2-10 8-10 14z" fill="#4ade80"/>
+          </svg>
+        </div>
         <div class="brand-text">
           <h1>Meena Marketing</h1>
           <div class="brand-sub">WhatsApp Voice Console</div>
         </div>
       </div>
       <div class="header-actions">
+        <button id="installBtn" type="button" class="btn-install hidden" onclick="installPWA()">Install</button>
         <span id="ramPill" class="ram-pill" title="Render 512 MB Free Tier RAM usage">RAM: -- MB</span>
         <button id="logoutBtn" class="btn-link hidden" onclick="logoutWA()">Logout</button>
       </div>
@@ -2250,9 +2728,67 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
           <div class="card">
             <div class="section-title">2. Outgoing Call Settings</div>
-            <label class="field-label">Phone Number(s) — +91 auto-added for 10-digit numbers</label>
-            <textarea id="phone" class="compact" placeholder="9876543210&#10;Or paste multiple numbers (one per line or comma separated)"></textarea>
-            <div class="meta"><span id="phoneCount">0</span> valid number(s) detected</div>
+
+            <!-- Professional Mobile Recipient Composer -->
+            <div class="recipients-header">
+              <div class="recipients-title-wrap">
+                <span class="recipients-label">Recipients</span>
+                <span id="phoneCountPill" class="count-pill"><span id="phoneCount">0</span> selected</span>
+              </div>
+              <div class="recipients-tools">
+                <button type="button" id="bulkToggleBtn" class="mini-text-btn" onclick="toggleBulkPaste()">Bulk paste</button>
+                <button type="button" id="clearRecipientsBtn" class="mini-text-btn danger hidden" onclick="clearAllRecipients()">Clear</button>
+              </div>
+            </div>
+
+            <!-- Single-Line Mobile Input + Plus Button + Contacts Picker Button Side-by-Side -->
+            <div class="recipient-bar">
+              <input
+                id="phoneInput"
+                type="tel"
+                inputmode="tel"
+                autocomplete="tel"
+                placeholder="Type 10-digit number (+91 auto)"
+              />
+              <button
+                type="button"
+                id="addPhoneBtn"
+                class="bar-icon-btn add-btn"
+                title="Add number"
+                aria-label="Add phone number"
+                onclick="addTypedRecipient()"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+                  <path d="M12 5v14M5 12h14"/>
+                </svg>
+              </button>
+              <button
+                type="button"
+                id="pickContactBtn"
+                class="bar-icon-btn contact-btn hidden"
+                title="Pick from mobile contacts"
+                aria-label="Pick from mobile contacts"
+                onclick="pickMobileContacts()"
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/>
+                  <circle cx="9" cy="7" r="4"/>
+                  <path d="M19 8v6M22 11h-6"/>
+                </svg>
+              </button>
+            </div>
+
+            <!-- Selected Recipient Chips -->
+            <div id="recipientChips" class="recipient-chips hidden"></div>
+
+            <!-- Optional Bulk Paste Drawer -->
+            <div id="bulkDrawer" class="bulk-drawer hidden">
+              <textarea id="phone" class="compact" placeholder="Paste multiple numbers (one per line, comma, or semicolon separated)"></textarea>
+              <div class="bulk-drawer-actions">
+                <button type="button" class="btn-secondary" onclick="importBulkNumbers()">Add Numbers to List</button>
+                <button type="button" class="btn-link" onclick="toggleBulkPaste(false)" style="min-height:38px;padding:0 14px;">Done</button>
+              </div>
+            </div>
 
             <div class="row">
               <div>
@@ -2398,6 +2934,17 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         <span>Live Log</span>
       </button>
     </nav>
+
+    <!-- Multi-Number Contact Selection Bottom Sheet -->
+    <div id="multiNumSheet" class="sheet-backdrop hidden" onclick="if (event.target === this) closeMultiNumSheet()">
+      <div class="bottom-sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+        <div class="sheet-handle"></div>
+        <div id="sheetTitle" class="sheet-title">Choose Number</div>
+        <div id="sheetSub" class="sheet-sub">This contact has multiple phone numbers. Tap to add:</div>
+        <div id="sheetList" class="sheet-list"></div>
+        <button type="button" class="btn-secondary" onclick="closeMultiNumSheet()" style="margin-top:12px;">Done</button>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -2430,9 +2977,335 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let settingsHydrated = false;
     let pollTimer = null;
     let toastTimer = null;
+    let deferredInstallPrompt = null;
+    let wasRunningCampaign = false;
+
+    // Selected outgoing recipients [{ number: '919876543210', name: 'Ravi' }]
+    const selectedRecipients = [];
+    let pendingMultiContacts = [];
+
+    // Subtle Mobile Haptic Feedback Helper (Android Chrome; safe no-op on iOS/Desktop)
+    function haptic(pattern = 10) {
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(pattern);
+        }
+      } catch {}
+    }
+
+    // Register PWA Service Worker & Capture Install Prompt
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').catch(() => {});
+      });
+    }
+
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredInstallPrompt = e;
+      const btn = document.getElementById('installBtn');
+      if (btn) btn.classList.remove('hidden');
+    });
+
+    window.addEventListener('appinstalled', () => {
+      deferredInstallPrompt = null;
+      const btn = document.getElementById('installBtn');
+      if (btn) btn.classList.add('hidden');
+      haptic([15, 40, 25]);
+      showToast('Meena Voice installed on your home screen.', true);
+    });
+
+    async function installPWA() {
+      if (!deferredInstallPrompt) return;
+      haptic(12);
+      deferredInstallPrompt.prompt();
+      try {
+        const choice = await deferredInstallPrompt.userChoice;
+        if (choice && choice.outcome === 'accepted') {
+          haptic([15, 40, 25]);
+        }
+      } catch {}
+      deferredInstallPrompt = null;
+      document.getElementById('installBtn').classList.add('hidden');
+    }
+
+    // Show Native Contact Picker button only when supported by the browser (Android Chrome/Edge)
+    const supportsContactPicker = 'contacts' in navigator && 'ContactsManager' in window;
+    if (supportsContactPicker) {
+      document.getElementById('pickContactBtn').classList.remove('hidden');
+    }
+
+    function normalizeSinglePhone(raw) {
+      let d = String(raw || '').replace(/\\D/g, '');
+      if (d.length === 11 && d.startsWith('0')) d = d.slice(1);
+      if (d.length === 10) return '91' + d;
+      if (d.length === 12 && d.startsWith('91')) return d;
+      if (d.length >= 11 && d.length <= 15) return d;
+      return null;
+    }
+
+    function formatDisplayPhone(num) {
+      const s = String(num || '');
+      if (s.length === 12 && s.startsWith('91')) {
+        return '+91 ' + s.slice(2, 7) + ' ' + s.slice(7);
+      }
+      return '+' + s;
+    }
+
+    function addRecipient(rawPhone, name = '') {
+      const normalized = normalizeSinglePhone(rawPhone);
+      if (!normalized) return false;
+      const existing = selectedRecipients.find((r) => r.number === normalized);
+      if (existing) {
+        if (name && !existing.name) {
+          existing.name = name.trim().slice(0, 40);
+          renderRecipients();
+        }
+        return false;
+      }
+      selectedRecipients.push({
+        number: normalized,
+        name: String(name || '').trim().slice(0, 40),
+      });
+      return true;
+    }
+
+    function removeRecipient(number) {
+      const idx = selectedRecipients.findIndex((r) => r.number === number);
+      if (idx >= 0) {
+        selectedRecipients.splice(idx, 1);
+        haptic(10);
+        renderRecipients();
+      }
+    }
+
+    function clearAllRecipients() {
+      if (selectedRecipients.length === 0) return;
+      selectedRecipients.length = 0;
+      document.getElementById('phoneInput').value = '';
+      document.getElementById('phone').value = '';
+      haptic([25, 40, 25]);
+      renderRecipients();
+    }
+
+    function renderRecipients() {
+      const container = document.getElementById('recipientChips');
+      const countEl = document.getElementById('phoneCount');
+      const pillEl = document.getElementById('phoneCountPill');
+      const clearBtn = document.getElementById('clearRecipientsBtn');
+
+      const typedCandidate = normalizeSinglePhone(document.getElementById('phoneInput').value);
+      const extraTyped =
+        typedCandidate && !selectedRecipients.some((r) => r.number === typedCandidate) ? 1 : 0;
+      const totalCount = selectedRecipients.length + extraTyped;
+
+      countEl.textContent = totalCount;
+      pillEl.classList.toggle('has-items', totalCount > 0);
+      clearBtn.classList.toggle('hidden', selectedRecipients.length === 0);
+
+      container.innerHTML = '';
+      if (selectedRecipients.length === 0) {
+        container.classList.add('hidden');
+        return;
+      }
+
+      container.classList.remove('hidden');
+      for (const item of selectedRecipients) {
+        const chip = document.createElement('div');
+        chip.className = 'contact-chip';
+
+        const avatar = document.createElement('div');
+        avatar.className = 'chip-avatar';
+        avatar.textContent = item.name ? item.name.charAt(0).toUpperCase() : '#';
+
+        const info = document.createElement('div');
+        info.className = 'chip-info';
+
+        if (item.name) {
+          const nameEl = document.createElement('span');
+          nameEl.className = 'chip-name';
+          nameEl.textContent = item.name;
+          info.appendChild(nameEl);
+        }
+
+        const numEl = document.createElement('span');
+        numEl.className = 'chip-num' + (item.name ? '' : ' primary');
+        numEl.textContent = formatDisplayPhone(item.number);
+        info.appendChild(numEl);
+
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'chip-remove';
+        rmBtn.setAttribute('aria-label', 'Remove ' + (item.name || item.number));
+        rmBtn.textContent = '×';
+        rmBtn.onclick = () => removeRecipient(item.number);
+
+        chip.appendChild(avatar);
+        chip.appendChild(info);
+        chip.appendChild(rmBtn);
+        container.appendChild(chip);
+      }
+    }
+
+    function addTypedRecipient() {
+      const input = document.getElementById('phoneInput');
+      const raw = input.value.trim();
+      if (!raw) {
+        input.focus();
+        return;
+      }
+
+      // Support pasting multiple numbers directly into the single-line input
+      const tokens = raw.split(/[\\n,;]+/).map((s) => s.trim()).filter(Boolean);
+      let added = 0;
+      for (const t of tokens) {
+        if (addRecipient(t)) added += 1;
+      }
+
+      if (added > 0) {
+        input.value = '';
+        haptic(12);
+        renderRecipients();
+      } else {
+        const alreadyExists = tokens.some((t) => {
+          const n = normalizeSinglePhone(t);
+          return n && selectedRecipients.some((r) => r.number === n);
+        });
+        haptic([30, 50, 30]);
+        showToast(alreadyExists ? 'Number is already in your list.' : 'Enter a valid 10-digit phone number.');
+      }
+    }
+
+    function toggleBulkPaste(forceState) {
+      const drawer = document.getElementById('bulkDrawer');
+      const open = typeof forceState === 'boolean' ? forceState : drawer.classList.contains('hidden');
+      drawer.classList.toggle('hidden', !open);
+      haptic(10);
+      if (open) document.getElementById('phone').focus();
+    }
+
+    function importBulkNumbers() {
+      const box = document.getElementById('phone');
+      const raw = box.value.trim();
+      if (!raw) return showToast('Paste at least one phone number first.');
+      const tokens = raw.split(/[\\n,;]+/).map((s) => s.trim()).filter(Boolean);
+      let added = 0;
+      for (const t of tokens) {
+        if (addRecipient(t)) added += 1;
+      }
+      if (added > 0) {
+        box.value = '';
+        toggleBulkPaste(false);
+        haptic([15, 40, 25]);
+        renderRecipients();
+        showToast(\`Added \${added} recipient(s) to list.\`, true);
+      } else {
+        haptic([30, 50, 30]);
+        showToast('No new valid phone numbers found.');
+      }
+    }
+
+    function openNextMultiNumSheet() {
+      const sheet = document.getElementById('multiNumSheet');
+      if (pendingMultiContacts.length === 0) {
+        sheet.classList.add('hidden');
+        return;
+      }
+      const next = pendingMultiContacts.shift();
+      document.getElementById('sheetTitle').textContent = next.name || 'Select Number';
+      document.getElementById('sheetSub').textContent =
+        'This contact has multiple numbers. Tap the one(s) you want to add:';
+
+      const list = document.getElementById('sheetList');
+      list.innerHTML = '';
+      for (const num of next.numbers) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sheet-option';
+        const left = document.createElement('span');
+        left.textContent = formatDisplayPhone(num);
+        const tag = document.createElement('span');
+        tag.className = 'add-tag';
+        tag.textContent = selectedRecipients.some((r) => r.number === num) ? 'Added' : '+ Add';
+        btn.appendChild(left);
+        btn.appendChild(tag);
+        btn.onclick = () => {
+          if (addRecipient(num, next.name)) {
+            haptic(12);
+            tag.textContent = 'Added';
+            renderRecipients();
+          }
+        };
+        list.appendChild(btn);
+      }
+      sheet.classList.remove('hidden');
+    }
+
+    function closeMultiNumSheet() {
+      haptic(10);
+      if (pendingMultiContacts.length > 0) {
+        openNextMultiNumSheet();
+      } else {
+        document.getElementById('multiNumSheet').classList.add('hidden');
+      }
+    }
+
+    async function pickMobileContacts() {
+      if (!supportsContactPicker) {
+        return showToast('Contact Picker is only supported in Chrome/Edge on Android.');
+      }
+      haptic(10);
+      try {
+        const picked = await navigator.contacts.select(['name', 'tel'], { multiple: true });
+        if (!Array.isArray(picked) || picked.length === 0) return;
+
+        let addedCount = 0;
+        pendingMultiContacts = [];
+
+        for (const c of picked) {
+          const contactName = Array.isArray(c.name) && c.name[0] ? String(c.name[0]).trim() : '';
+          const rawTels = Array.isArray(c.tel) ? c.tel : [];
+          const uniqueNums = [];
+          for (const t of rawTels) {
+            const norm = normalizeSinglePhone(t);
+            if (norm && !uniqueNums.includes(norm)) uniqueNums.push(norm);
+          }
+          if (uniqueNums.length === 1) {
+            if (addRecipient(uniqueNums[0], contactName)) addedCount += 1;
+          } else if (uniqueNums.length > 1) {
+            pendingMultiContacts.push({ name: contactName, numbers: uniqueNums });
+          }
+        }
+
+        renderRecipients();
+        if (addedCount > 0) {
+          haptic([15, 40, 25]);
+          showToast(\`Added \${addedCount} contact(s) from phonebook.\`, true);
+        }
+        if (pendingMultiContacts.length > 0) {
+          openNextMultiNumSheet();
+        }
+      } catch (err) {
+        if (err && err.name !== 'AbortError') {
+          showToast('Could not open contacts: ' + err.message);
+        }
+      }
+    }
+
+    document.getElementById('phoneInput').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        addTypedRecipient();
+      }
+    });
+
+    document.getElementById('phoneInput').addEventListener('input', () => {
+      renderRecipients();
+    });
 
     function switchAppTab(tab) {
       activeAppTab = tab;
+      haptic(10);
       document.getElementById('tabDialer').classList.toggle('hidden', tab !== 'dialer');
       document.getElementById('tabIncoming').classList.toggle('hidden', tab !== 'incoming');
       document.getElementById('tabActivity').classList.toggle('hidden', tab !== 'activity');
@@ -2453,12 +3326,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const box = document.getElementById('toastBox');
       box.textContent = msg;
       box.className = 'toast' + (isOk ? ' ok' : '');
+      if (!isOk) haptic([30, 50, 30]);
       if (toastTimer) clearTimeout(toastTimer);
       toastTimer = setTimeout(() => box.classList.add('hidden'), 5000);
     }
 
     function switchOutgoingTab(mode) {
       outgoingMode = mode;
+      haptic(10);
       document.getElementById('outTabTts').classList.toggle('active', mode === 'tts');
       document.getElementById('outTabUpload').classList.toggle('active', mode === 'upload');
       document.getElementById('outTtsPane').classList.toggle('hidden', mode !== 'tts');
@@ -2467,6 +3342,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     function switchIncomingCustomTab(mode) {
       incomingCustomMode = mode;
+      haptic(10);
       document.getElementById('inTabTts').classList.toggle('active', mode === 'tts');
       document.getElementById('inTabUpload').classList.toggle('active', mode === 'upload');
       document.getElementById('inCustomTtsPane').classList.toggle('hidden', mode !== 'tts');
@@ -2499,6 +3375,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         pill.classList.add('hidden');
         return;
       }
+      haptic(10);
       document.getElementById('outFileName').textContent = file.name;
       document.getElementById('outFileSize').textContent = formatSize(file.size);
       pill.classList.remove('hidden');
@@ -2511,6 +3388,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         pill.classList.add('hidden');
         return;
       }
+      haptic(10);
       document.getElementById('inFileName').textContent = file.name;
       document.getElementById('inFileSize').textContent = formatSize(file.size);
       pill.classList.remove('hidden');
@@ -2530,6 +3408,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     function applyPreset(key) {
       const text = SCRIPT_PRESETS[key];
       if (!text) return;
+      haptic(10);
       const el = document.getElementById('scriptText');
       el.value = text;
       document.getElementById('charCount').textContent = text.length;
@@ -2556,10 +3435,6 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       document.getElementById('charCount').textContent = e.target.value.length;
     });
 
-    document.getElementById('phone').addEventListener('input', (e) => {
-      document.getElementById('phoneCount').textContent = countValidPhones(e.target.value);
-    });
-
     function updateAutoAnswerBadge(enabled) {
       const badge = document.getElementById('autoStatusBadge');
       if (!badge) return;
@@ -2568,6 +3443,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     async function toggleAutoAnswer() {
+      haptic(12);
       toggleLockUntil = Date.now() + 2500;
       const enabled = document.getElementById('autoAnswerToggle').checked;
       updateAutoAnswerBadge(enabled);
@@ -2584,6 +3460,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (!file) return showToast('Please tap to select an audio file first.');
       if (file.size > 15 * 1024 * 1024) return showToast('File exceeds 15 MB limit.');
 
+      haptic(10);
       const btn = document.getElementById('uploadOutBtn');
       btn.disabled = true;
       btn.textContent = 'Streaming & Compressing...';
@@ -2605,6 +3482,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         player.load();
         document.getElementById('previewLabel').textContent = data.audioSourceLabel;
         document.getElementById('previewBox').classList.remove('hidden');
+        haptic([15, 40, 25]);
         showToast(
           data.compressed
             ? \`Audio ready! Compressed \${data.originalSize} → \${data.finalSize}\`
@@ -2625,6 +3503,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       if (!file) return showToast('Please select an incoming greeting audio file first.');
       if (file.size > 15 * 1024 * 1024) return showToast('File exceeds 15 MB limit.');
 
+      haptic(10);
       const btn = document.getElementById('inUploadBtn');
       btn.disabled = true;
       btn.textContent = 'Streaming & Compressing...';
@@ -2649,6 +3528,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
           document.getElementById('inPreviewBox').classList.remove('hidden');
         }
+        haptic([15, 40, 25]);
         showToast(
           data.compressed
             ? \`Incoming audio active! (\${data.originalSize} → \${data.finalSize})\`
@@ -2664,6 +3544,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     async function saveIncomingSettings() {
+      haptic(10);
       const btn = document.getElementById('saveIncomingBtn');
       btn.disabled = true;
       btn.textContent = 'Saving...';
@@ -2692,6 +3573,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
           document.getElementById('inPreviewBox').classList.remove('hidden');
         }
+        haptic([15, 40, 25]);
         showToast('Incoming & follow-up settings saved.', true);
       } catch (err) {
         showToast(err.message);
@@ -2707,6 +3589,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const voice = document.getElementById('voice').value;
       if (!text) return showToast('Please paste your text first.');
 
+      haptic(10);
       const btn = document.getElementById('genBtn');
       btn.disabled = true;
       btn.textContent = 'Generating Audio...';
@@ -2725,6 +3608,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         player.load();
         document.getElementById('previewLabel').textContent = data.audioSourceLabel || 'Audio Ready — Preview before calling';
         document.getElementById('previewBox').classList.remove('hidden');
+        haptic([15, 40, 25]);
         showToast('Audio generated and ready to preview.', true);
       } catch (err) {
         showToast(err.message);
@@ -2735,7 +3619,24 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     async function startCalls() {
-      const phone = document.getElementById('phone').value.trim();
+      // Auto-include any typed number in phoneInput or bulk textarea seamlessly
+      const typedRaw = document.getElementById('phoneInput').value.trim();
+      if (typedRaw) {
+        for (const t of typedRaw.split(/[\\n,;]+/)) {
+          addRecipient(t);
+        }
+        document.getElementById('phoneInput').value = '';
+      }
+      const bulkRaw = document.getElementById('phone').value.trim();
+      if (bulkRaw) {
+        for (const t of bulkRaw.split(/[\\n,;]+/)) {
+          addRecipient(t);
+        }
+        document.getElementById('phone').value = '';
+      }
+      renderRecipients();
+
+      const phone = selectedRecipients.map((r) => r.number).join(',');
       const repeatCount = document.getElementById('repeatCount').value;
       const delayValue = document.getElementById('delayValue').value;
       const delayUnit = document.getElementById('delayUnit').value;
@@ -2746,17 +3647,23 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         body: JSON.stringify({ phone, repeatCount, delayValue, delayUnit }),
       });
       const data = await res.json();
-      if (!res.ok) showToast(data.error || 'Could not start calls');
+      if (!res.ok) {
+        showToast(data.error || 'Could not start calls');
+      } else {
+        haptic([15, 40, 25]);
+      }
       pollStatus();
     }
 
     async function cancelCalls() {
+      haptic([30, 50, 30]);
       await fetch('/api/cancel-calls', { method: 'POST' });
       pollStatus();
     }
 
     async function logoutWA() {
       if (!confirm('Disconnect WhatsApp and generate a new QR code?')) return;
+      haptic([25, 40, 25]);
       await fetch('/api/logout', { method: 'POST' });
       lastQrVersion = 0;
       document.getElementById('qrImg').classList.add('hidden');
@@ -2895,6 +3802,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         }
 
         const running = data.campaign.running;
+        if (wasRunningCampaign && !running && data.campaign.statusText && data.campaign.statusText.startsWith('Completed')) {
+          haptic([15, 40, 25]);
+        }
+        wasRunningCampaign = running;
         if (running) isActive = true;
         nextCallTimestamp = data.campaign.nextCallAt;
         document.getElementById('statusText').textContent = data.campaign.statusText;
@@ -2976,7 +3887,7 @@ process.on('SIGINT', () => shutdown('SIGINT'));
 
 (async () => {
   await ensureTempDirs();
-  // Pre-warm 2 Tamil incoming greetings in the background without delaying server startup
+  // Sequentially pre-warm all 10 Tamil incoming greetings in /tmp (zero RAM spike)
   prewarmIncomingCache();
   server = app.listen(PORT, HOST, () => {
     console.log(`Meena Marketing Voice running on http://${HOST}:${PORT}`);
