@@ -62,6 +62,9 @@ const DASHBOARD_AUTH_TOKEN = DASHBOARD_PIN
   : '';
 const PIN_MAX_ATTEMPTS = 5;
 const PIN_LOCKOUT_MS = 60 * 1000; // 1-minute cooldown after 5 failed PIN attempts per IP
+if (DASHBOARD_PIN && !/^\d{6}$/.test(DASHBOARD_PIN)) {
+  console.warn('[Auth] Warning: DASHBOARD_PIN should be exactly 6 numeric digits (0-9) for the mobile PIN keypad.');
+}
 const API_KEY = (process.env.API_KEY || '').trim();
 const PREWARM_STEP_DELAY_MS = 1_500; // Sequential low-RAM stagger between cached greetings
 
@@ -4496,6 +4499,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       </div>
     </div>
   </div>
+  <script>
+    (function () {
+      try {
+        if (${Boolean(DASHBOARD_PIN)} && !localStorage.getItem('meena_voice_pin_token')) {
+          document.getElementById('pinOverlay').classList.remove('hidden');
+        }
+      } catch {}
+    })();
+  </script>
 
   <div class="app-shell">
     <!-- Sticky Mobile App Header -->
@@ -4933,6 +4945,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let isVerifyingPin = false;
     let isDashboardUnlocked = !SERVER_PIN_REQUIRED;
     let pinCooldownTimer = null;
+    let pinCooldownUntil = 0;
 
     // Selected outgoing recipients [{ number: '919876543210', name: 'Ravi' }]
     const selectedRecipients = [];
@@ -4998,10 +5011,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     function showPinOverlay(message = '') {
       isDashboardUnlocked = false;
+      isVerifyingPin = false;
       if (pollTimer) {
         clearTimeout(pollTimer);
         pollTimer = null;
       }
+      lastAudioVersion = 0;
+      lastCustomInVersion = 0;
+      lastActiveApiAudioVersion = 0;
       pinInputBuffer = '';
       renderPinDots(false);
       setPinMessage(message, false);
@@ -5034,6 +5051,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     function startPinCooldown(seconds) {
       if (pinCooldownTimer) clearInterval(pinCooldownTimer);
+      pinCooldownUntil = Date.now() + seconds * 1000;
       let rem = seconds;
       setPinMessage(\`Too many wrong attempts. Try again in \${rem}s.\`, false);
       pinCooldownTimer = setInterval(() => {
@@ -5041,6 +5059,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (rem <= 0) {
           clearInterval(pinCooldownTimer);
           pinCooldownTimer = null;
+          pinCooldownUntil = 0;
           setPinMessage('', false);
         } else {
           setPinMessage(\`Too many wrong attempts. Try again in \${rem}s.\`, false);
@@ -5049,6 +5068,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     function pinPress(digit) {
+      if (Date.now() < pinCooldownUntil) {
+        haptic([25, 40, 25]);
+        return;
+      }
       if (isVerifyingPin || pinInputBuffer.length >= PIN_LENGTH) return;
       haptic(12);
       pinInputBuffer += String(digit);
@@ -5090,6 +5113,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
         if (res.ok && data.ok) {
           if (data.token) setStoredPinToken(data.token);
+          isVerifyingPin = false;
           haptic([15, 35, 25]);
           hidePinOverlay();
           pollStatus();
