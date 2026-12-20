@@ -42,6 +42,7 @@ const AUDIO_TMP_PATH = path.join(TMP_BASE, 'tts_output.tmp.mp3');
 const CUSTOM_INCOMING_PATH = path.join(TMP_BASE, 'custom_incoming.mp3');
 const CUSTOM_INCOMING_TMP_PATH = path.join(TMP_BASE, 'custom_incoming.tmp.mp3');
 const INCOMING_CACHE_DIR = path.join(TMP_BASE, 'incoming_cache');
+const JOBS_DIR = path.join(TMP_BASE, 'jobs');
 
 const MAX_TTS_CHARS = 15_000;
 const MAX_UPLOAD_BYTES = 15 * 1024 * 1024; // 15 MB hard stream cap (zero RAM buffering)
@@ -52,7 +53,27 @@ const LAST_CALL_TTL_MS = 5 * 60 * 1000; // 5-minute retention for Last Called Co
 const RECONNECT_BASE_MS = 3_000;
 const RECONNECT_MAX_MS = 30_000;
 const DASHBOARD_PASSWORD = (process.env.DASHBOARD_PASSWORD || '').trim();
+const DASHBOARD_PIN = (process.env.DASHBOARD_PIN || DASHBOARD_PASSWORD || '').trim();
+const DASHBOARD_AUTH_TOKEN = DASHBOARD_PIN
+  ? crypto
+      .createHmac('sha256', DASHBOARD_PIN)
+      .update('meena-voice-dashboard-pin-v1')
+      .digest('hex')
+  : '';
+const PIN_MAX_ATTEMPTS = 5;
+const PIN_LOCKOUT_MS = 60 * 1000; // 1-minute cooldown after 5 failed PIN attempts per IP
+const API_KEY = (process.env.API_KEY || '').trim();
 const PREWARM_STEP_DELAY_MS = 1_500; // Sequential low-RAM stagger between cached greetings
+
+// Server-to-Server Voice Call API Limits (Render 512 MB RAM Safe)
+const MAX_QUEUED_JOBS = Math.max(1, Math.min(100, Number(process.env.MAX_QUEUED_JOBS) || 30));
+const MAX_JOB_HISTORY = 50;
+const JOB_HISTORY_TTL_MS = 60 * 60 * 1000; // 1-hour retention for completed API job lookups
+const DEFAULT_RING_TIMEOUT_SEC = 45;
+const DEFAULT_MAX_CALL_SEC = 900;
+const WEBHOOK_TIMEOUT_MS = 10_000;
+const WEBHOOK_MAX_RETRIES = 2;
+const AUDIO_URL_TIMEOUT_MS = 30_000;
 
 const ALLOWED_AUDIO_EXTS = new Set([
   '.mp3',
@@ -70,6 +91,25 @@ const ALLOWED_AUDIO_EXTS = new Set([
   '.3gp',
   '.caf',
 ]);
+
+const CONTENT_TYPE_EXT_MAP = {
+  'audio/mpeg': '.mp3',
+  'audio/mp3': '.mp3',
+  'audio/mp4': '.m4a',
+  'audio/x-m4a': '.m4a',
+  'audio/m4a': '.m4a',
+  'audio/wav': '.wav',
+  'audio/x-wav': '.wav',
+  'audio/wave': '.wav',
+  'audio/ogg': '.ogg',
+  'audio/opus': '.opus',
+  'audio/aac': '.aac',
+  'audio/webm': '.webm',
+  'audio/flac': '.flac',
+  'audio/amr': '.amr',
+  'audio/3gpp': '.3gp',
+  'audio/x-caf': '.caf',
+};
 
 // Lightweight silent Pino-compatible logger for Baileys (prevents log-buffer RAM bloat)
 const silentLogger = {
@@ -190,6 +230,7 @@ self.addEventListener('fetch', (event) => {
 `;
 
 const PUBLIC_PWA_PATHS = new Set([
+  '/',
   '/health',
   '/manifest.webmanifest',
   '/sw.js',
@@ -225,17 +266,32 @@ let incomingFollowUpEnabled = false;
 let outgoingMissedFollowUpEnabled = false;
 let followUpText = DEFAULT_FOLLOWUP_TEXT;
 
+// Server-to-Server External API State & Unified Call Queue
+let apiEnabled = true;
+const callJobQueue = []; // FIFO queue shared by both Web UI and external API
+let activeJob = null;
+let isProcessingQueue = false;
+const jobHistory = new Map(); // jobId -> sanitized snapshot (capped at MAX_JOB_HISTORY)
+const idempotencyMap = new Map(); // idempotencyKey -> jobId
+let activeCallAudioPath = null; // Live audio file path of currently running API job for UI preview
+let activeCallAudioVersion = 0;
+
+// Lightweight per-IP rate limiter for 6-digit PIN verification (capped to avoid RAM growth)
+const pinAttemptsByIp = new Map();
+
 let lastIncomingInfo = 'No incoming calls answered yet.';
 let activeIncomingCalls = 0;
 let lastIncomingMsgIndex = -1; // Prevents repeating the same greeting on consecutive calls
 let isWarmingSingleIncoming = false; // Ensures at most 1 background TTS stream runs at a time
 const incomingLog = []; // Capped at 5 entries (zero memory bloat)
+const outgoingLog = []; // Capped at 15 entries (tracks both Manual UI and External API calls)
 
 // Lightweight session counters (zero RAM overhead)
 const sessionStats = {
   incomingAnswered: 0,
   outgoingAnswered: 0,
   outgoingMissed: 0,
+  apiJobsCompleted: 0,
 };
 
 // Last Called Contact Status (Auto-expires after 5 minutes; overwritten on next call)
@@ -258,42 +314,163 @@ let resolvedFfmpegBin = null;
 let campaignState = {
   running: false,
   cancelled: false,
+  source: null, // 'ui' | 'api' | null
+  jobId: null,
   currentCall: 0,
   totalCalls: 0,
+  queueLength: 0,
   nextCallAt: null,
   statusText: 'Idle — ready to generate or upload audio and call.',
+  activeJobInfo: null, // Full live details of the currently running call (for Web Dashboard)
 };
 
 // ---------------------------------------------------------------------------
-// Express App & Optional Security Middleware
+// Express App & PIN / API Security Middleware
 // ---------------------------------------------------------------------------
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '512kb' }));
 
-// Optional HTTP Basic Auth when DASHBOARD_PASSWORD env var is set on Render
-if (DASHBOARD_PASSWORD) {
-  app.use((req, res, next) => {
-    if (PUBLIC_PWA_PATHS.has(req.path)) return next();
-    const header = req.headers.authorization || '';
-    if (header.startsWith('Basic ')) {
-      const decoded = Buffer.from(header.slice(6), 'base64').toString('utf8');
-      const sepIdx = decoded.indexOf(':');
-      const provided = sepIdx >= 0 ? decoded.slice(sepIdx + 1) : '';
-      const expectedBuf = Buffer.from(DASHBOARD_PASSWORD);
-      const providedBuf = Buffer.from(provided);
-      if (
-        expectedBuf.length === providedBuf.length &&
-        crypto.timingSafeEqual(expectedBuf, providedBuf)
-      ) {
-        return next();
-      }
-    }
-    res.setHeader('WWW-Authenticate', 'Basic realm="Meena Marketing Voice"');
-    return res.status(401).send('Authentication required.');
+// Timing-safe secret comparison helper
+function timingSafeMatch(expected, provided) {
+  const expectedBuf = Buffer.from(String(expected || ''));
+  const providedBuf = Buffer.from(String(provided || ''));
+  if (!expectedBuf.length || expectedBuf.length !== providedBuf.length) return false;
+  return crypto.timingSafeEqual(expectedBuf, providedBuf);
+}
+
+// Validate stateless HMAC dashboard token (from header or audio query param)
+function isValidDashboardToken(req) {
+  if (!DASHBOARD_PIN) return true;
+  const headerToken = String(req.headers['x-dashboard-token'] || '').trim();
+  const queryToken = String(req.query?.token || '').trim();
+  const provided = headerToken || queryToken;
+  return Boolean(provided && timingSafeMatch(DASHBOARD_AUTH_TOKEN, provided));
+}
+
+// Protect all dashboard /api/* routes with native 6-digit PIN token (no browser Basic Auth popup)
+// Note: Public PWA routes, /api/auth/*, and /api/v1/* (which use API_KEY) bypass this middleware
+app.use((req, res, next) => {
+  if (
+    !DASHBOARD_PIN ||
+    PUBLIC_PWA_PATHS.has(req.path) ||
+    req.path.startsWith('/api/auth/') ||
+    req.path.startsWith('/api/v1/')
+  ) {
+    return next();
+  }
+  if (isValidDashboardToken(req)) {
+    return next();
+  }
+  return res.status(401).json({
+    ok: false,
+    authRequired: true,
+    error: 'PIN authentication required.',
+  });
+});
+
+// Dedicated Server-to-Server API Authentication Middleware (/api/v1/*)
+function requireApiAuth(req, res, next) {
+  const effectiveSecret = API_KEY || DASHBOARD_PIN;
+  if (!effectiveSecret) return next();
+
+  const authHeader = String(req.headers.authorization || '');
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+  const apiKeyHeader = String(req.headers['x-api-key'] || '').trim();
+  const provided = apiKeyHeader || bearerToken;
+
+  if (provided && timingSafeMatch(effectiveSecret, provided)) {
+    return next();
+  }
+
+  return res.status(401).json({
+    ok: false,
+    error: 'Unauthorized. Provide a valid X-API-Key or Authorization: Bearer <API_KEY> header.',
   });
 }
+
+// ---------------------------------------------------------------------------
+// Dashboard 6-Digit PIN Auth Endpoints (Stateless HMAC + Brute-Force Guard)
+// ---------------------------------------------------------------------------
+function getClientIp(req) {
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').slice(0, 64);
+}
+
+function prunePinRateLimiter() {
+  const now = Date.now();
+  for (const [ip, rec] of pinAttemptsByIp.entries()) {
+    if (now >= rec.resetAt) pinAttemptsByIp.delete(ip);
+  }
+  while (pinAttemptsByIp.size > 200) {
+    const oldest = pinAttemptsByIp.keys().next().value;
+    pinAttemptsByIp.delete(oldest);
+  }
+}
+
+app.get('/api/auth/check', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    pinRequired: Boolean(DASHBOARD_PIN),
+    authenticated: isValidDashboardToken(req),
+  });
+});
+
+app.post('/api/auth/verify-pin', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!DASHBOARD_PIN) {
+    return res.json({ ok: true, pinRequired: false, token: '' });
+  }
+
+  prunePinRateLimiter();
+  const ip = getClientIp(req);
+  const now = Date.now();
+  let rec = pinAttemptsByIp.get(ip);
+
+  if (rec && rec.count >= PIN_MAX_ATTEMPTS && now < rec.resetAt) {
+    const retryAfterSec = Math.max(1, Math.ceil((rec.resetAt - now) / 1000));
+    return res.status(429).json({
+      ok: false,
+      error: `Too many wrong attempts. Try again in ${retryAfterSec}s.`,
+      retryAfterSec,
+    });
+  }
+
+  const providedPin = String(req.body?.pin || '').trim();
+  if (providedPin && timingSafeMatch(DASHBOARD_PIN, providedPin)) {
+    pinAttemptsByIp.delete(ip);
+    return res.json({
+      ok: true,
+      pinRequired: true,
+      token: DASHBOARD_AUTH_TOKEN,
+    });
+  }
+
+  if (!rec || now >= rec.resetAt) {
+    rec = { count: 1, resetAt: now + PIN_LOCKOUT_MS };
+  } else {
+    rec.count += 1;
+    if (rec.count >= PIN_MAX_ATTEMPTS) {
+      rec.resetAt = now + PIN_LOCKOUT_MS;
+    }
+  }
+  pinAttemptsByIp.set(ip, rec);
+
+  const attemptsLeft = Math.max(0, PIN_MAX_ATTEMPTS - rec.count);
+  const retryAfterSec =
+    attemptsLeft === 0 ? Math.max(1, Math.ceil((rec.resetAt - now) / 1000)) : 0;
+
+  return res.status(attemptsLeft === 0 ? 429 : 401).json({
+    ok: false,
+    error:
+      attemptsLeft === 0
+        ? `Too many wrong attempts. Try again in ${retryAfterSec}s.`
+        : `Incorrect PIN (${attemptsLeft} attempt${attemptsLeft === 1 ? '' : 's'} left).`,
+    attemptsLeft,
+    retryAfterSec,
+  });
+});
 
 // ---------------------------------------------------------------------------
 // Utility Helpers
@@ -321,9 +498,17 @@ function pushIncomingLog(message) {
   console.log(`[Incoming] ${message}`);
 }
 
+function pushOutgoingLog(message) {
+  const entry = `[${formatISTTime()}] ${message}`;
+  outgoingLog.unshift(entry);
+  if (outgoingLog.length > 15) outgoingLog.length = 15;
+  console.log(`[Outgoing] ${message}`);
+}
+
 async function ensureTempDirs() {
   await fs.mkdir(TMP_BASE, { recursive: true });
   await fs.mkdir(INCOMING_CACHE_DIR, { recursive: true });
+  await fs.mkdir(JOBS_DIR, { recursive: true });
   await fs.unlink(AUDIO_TMP_PATH).catch(() => {});
   await fs.unlink(CUSTOM_INCOMING_TMP_PATH).catch(() => {});
 }
@@ -336,6 +521,28 @@ function getMemoryStatsMB() {
     heapTotalMB: Math.round(mem.heapTotal / 1048576),
     limitMB: 512,
   };
+}
+
+function generateJobId(prefix = 'call') {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString('hex')}`;
+}
+
+function parseBool(val, fallback = false) {
+  if (typeof val === 'boolean') return val;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') {
+    const s = val.trim().toLowerCase();
+    if (['true', '1', 'yes', 'on'].includes(s)) return true;
+    if (['false', '0', 'no', 'off', ''].includes(s)) return false;
+  }
+  return fallback;
+}
+
+function formatDelayLabel(delayMs) {
+  const sec = Math.round(delayMs / 1000);
+  if (sec >= 3600 && sec % 3600 === 0) return `${sec / 3600}h`;
+  if (sec >= 60 && sec % 60 === 0) return `${sec / 60}m`;
+  return `${sec}s`;
 }
 
 // Auto-detect ffmpeg binary (process.env.FFMPEG_PATH -> ffmpeg-static -> system ffmpeg)
@@ -412,6 +619,358 @@ function streamRequestToFile(req, destPath, maxBytes = MAX_UPLOAD_BYTES) {
     req.on('error', (err) => fail(err, 500));
     out.on('error', (err) => fail(err, 500));
   });
+}
+
+// Zero-Dependency Streaming multipart/form-data Parser (Zero RAM Buffering for Audio Files)
+function parseMultipartAudioRequest(req, tempDir, jobId, maxBytes = MAX_UPLOAD_BYTES) {
+  return new Promise((resolve, reject) => {
+    const contentType = String(req.headers['content-type'] || '');
+    const boundaryMatch = /boundary=(?:"([^"]+)"|([^;\s]+))/i.exec(contentType);
+    if (!boundaryMatch) {
+      const err = new Error('Invalid multipart/form-data request: missing boundary.');
+      err.statusCode = 400;
+      return reject(err);
+    }
+
+    const boundaryStr = boundaryMatch[1] || boundaryMatch[2];
+    const firstBoundary = Buffer.from(`--${boundaryStr}`);
+    const nextBoundary = Buffer.from(`\r\n--${boundaryStr}`);
+    const headerSep = Buffer.from('\r\n\r\n');
+
+    const fields = {};
+    let fileInfo = null;
+    let fileStream = null;
+    let fileBytes = 0;
+    let totalFieldBytes = 0;
+    const MAX_TOTAL_FIELD_BYTES = 256 * 1024;
+
+    let state = 'preamble'; // 'preamble' | 'headers' | 'field' | 'file' | 'done'
+    let buffer = Buffer.alloc(0);
+    let currentPart = null;
+    let fieldChunks = [];
+    let settled = false;
+
+    const cleanupFile = () => {
+      if (fileStream) {
+        try {
+          fileStream.destroy();
+        } catch {}
+        fileStream = null;
+      }
+      if (fileInfo?.tempPath) {
+        fs.unlink(fileInfo.tempPath).catch(() => {});
+      }
+    };
+
+    const fail = (err, statusCode = 400) => {
+      if (settled) return;
+      settled = true;
+      req.pause();
+      cleanupFile();
+      err.statusCode = statusCode;
+      reject(err);
+    };
+
+    const finishField = () => {
+      if (!currentPart?.name) return;
+      const val = Buffer.concat(fieldChunks).toString('utf8');
+      fieldChunks = [];
+      if (Object.prototype.hasOwnProperty.call(fields, currentPart.name)) {
+        if (!Array.isArray(fields[currentPart.name])) {
+          fields[currentPart.name] = [fields[currentPart.name]];
+        }
+        fields[currentPart.name].push(val);
+      } else {
+        fields[currentPart.name] = val;
+      }
+    };
+
+    const closeCurrentFile = () => {
+      if (!fileStream) return Promise.resolve();
+      const s = fileStream;
+      fileStream = null;
+      return new Promise((res, rej) => {
+        s.end((err) => (err ? rej(err) : res()));
+      });
+    };
+
+    const processBuffer = () => {
+      while (!settled && state !== 'done') {
+        if (state === 'preamble') {
+          const idx = buffer.indexOf(firstBoundary);
+          if (idx === -1) {
+            if (buffer.length > firstBoundary.length + 4) {
+              buffer = buffer.subarray(buffer.length - (firstBoundary.length + 4));
+            }
+            return;
+          }
+          const afterIdx = idx + firstBoundary.length;
+          if (buffer.length < afterIdx + 2) return;
+          const tail = buffer.subarray(afterIdx, afterIdx + 2).toString('ascii');
+          if (tail === '--') {
+            state = 'done';
+            return;
+          }
+          if (tail === '\r\n') {
+            buffer = buffer.subarray(afterIdx + 2);
+            state = 'headers';
+            continue;
+          }
+          buffer = buffer.subarray(afterIdx);
+          continue;
+        }
+
+        if (state === 'headers') {
+          const sepIdx = buffer.indexOf(headerSep);
+          if (sepIdx === -1) {
+            if (buffer.length > 16 * 1024) {
+              return fail(new Error('Multipart part headers too large.'), 400);
+            }
+            return;
+          }
+          const rawHeaders = buffer.subarray(0, sepIdx).toString('utf8');
+          buffer = buffer.subarray(sepIdx + headerSep.length);
+
+          const dispMatch = /content-disposition:\s*[^\r\n]*/i.exec(rawHeaders);
+          const nameMatch = dispMatch && /name="([^"]+)"/i.exec(dispMatch[0]);
+          const filenameMatch = dispMatch && /filename="([^"]*)"/i.exec(dispMatch[0]);
+          const ctMatch = /content-type:\s*([^\r\n;]+)/i.exec(rawHeaders);
+
+          currentPart = {
+            name: nameMatch ? nameMatch[1] : '',
+            filename: filenameMatch ? filenameMatch[1] : null,
+            contentType: ctMatch ? ctMatch[1].trim().toLowerCase() : '',
+          };
+
+          if (currentPart.filename !== null) {
+            if (fileInfo) {
+              return fail(new Error('Only one audio file upload is allowed per request.'), 400);
+            }
+            const parsed = parseUploadFilename(currentPart.filename || 'audio.mp3');
+            let ext = parsed.ext;
+            if (!ALLOWED_AUDIO_EXTS.has(ext) && CONTENT_TYPE_EXT_MAP[currentPart.contentType]) {
+              ext = CONTENT_TYPE_EXT_MAP[currentPart.contentType];
+            }
+            if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+              return fail(
+                new Error(
+                  `Unsupported audio format (${ext}). Use MP3, M4A, MP4, WAV, OGG, AAC, OPUS, CAF, or WEBM.`
+                ),
+                400
+              );
+            }
+            const destPath = path.join(tempDir, `${jobId}_raw${ext}`);
+            fileInfo = {
+              fieldName: currentPart.name,
+              filename: parsed.base,
+              ext,
+              contentType: currentPart.contentType,
+              tempPath: destPath,
+              bytes: 0,
+            };
+            fileStream = createWriteStream(destPath);
+            fileStream.on('error', (err) => fail(err, 500));
+            state = 'file';
+          } else {
+            fieldChunks = [];
+            state = 'field';
+          }
+          continue;
+        }
+
+        if (state === 'field') {
+          const bIdx = buffer.indexOf(nextBoundary);
+          if (bIdx === -1) {
+            const safeLen = Math.max(0, buffer.length - (nextBoundary.length + 4));
+            if (safeLen > 0) {
+              totalFieldBytes += safeLen;
+              if (totalFieldBytes > MAX_TOTAL_FIELD_BYTES) {
+                return fail(new Error('Form metadata fields exceed 256 KB limit.'), 413);
+              }
+              fieldChunks.push(Buffer.from(buffer.subarray(0, safeLen)));
+              buffer = buffer.subarray(safeLen);
+            }
+            return;
+          }
+          if (bIdx > 0) {
+            totalFieldBytes += bIdx;
+            if (totalFieldBytes > MAX_TOTAL_FIELD_BYTES) {
+              return fail(new Error('Form metadata fields exceed 256 KB limit.'), 413);
+            }
+            fieldChunks.push(Buffer.from(buffer.subarray(0, bIdx)));
+          }
+          const afterIdx = bIdx + nextBoundary.length;
+          if (buffer.length < afterIdx + 2) return;
+          finishField();
+          const tail = buffer.subarray(afterIdx, afterIdx + 2).toString('ascii');
+          buffer = buffer.subarray(afterIdx + 2);
+          state = tail === '--' ? 'done' : 'headers';
+          continue;
+        }
+
+        if (state === 'file') {
+          const bIdx = buffer.indexOf(nextBoundary);
+          if (bIdx === -1) {
+            const safeLen = Math.max(0, buffer.length - (nextBoundary.length + 4));
+            if (safeLen > 0) {
+              fileBytes += safeLen;
+              if (fileBytes > maxBytes) {
+                return fail(
+                  new Error(`Audio file too large. Maximum allowed size is ${formatBytes(maxBytes)}.`),
+                  413
+                );
+              }
+              const chunkToWrite = buffer.subarray(0, safeLen);
+              buffer = buffer.subarray(safeLen);
+              if (!fileStream.write(chunkToWrite)) {
+                req.pause();
+                fileStream.once('drain', () => {
+                  if (!settled) req.resume();
+                });
+                return;
+              }
+            }
+            return;
+          }
+          if (bIdx > 0) {
+            fileBytes += bIdx;
+            if (fileBytes > maxBytes) {
+              return fail(
+                new Error(`Audio file too large. Maximum allowed size is ${formatBytes(maxBytes)}.`),
+                413
+              );
+            }
+            fileStream.write(buffer.subarray(0, bIdx));
+          }
+          const afterIdx = bIdx + nextBoundary.length;
+          if (buffer.length < afterIdx + 2) return;
+          fileInfo.bytes = fileBytes;
+          const tail = buffer.subarray(afterIdx, afterIdx + 2).toString('ascii');
+          buffer = buffer.subarray(afterIdx + 2);
+          const closingStream = fileStream;
+          fileStream = null;
+          if (closingStream) {
+            closingStream.end();
+          }
+          state = tail === '--' ? 'done' : 'headers';
+          continue;
+        }
+      }
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
+      processBuffer();
+    });
+
+    req.on('end', async () => {
+      if (settled) return;
+      try {
+        processBuffer();
+        await closeCurrentFile();
+        if (fileInfo && fileInfo.bytes < 100) {
+          return fail(new Error('Uploaded audio file is empty or invalid.'), 400);
+        }
+        settled = true;
+        resolve({ fields, file: fileInfo });
+      } catch (err) {
+        fail(err, 500);
+      }
+    });
+
+    req.on('aborted', () => fail(new Error('Upload aborted by client.'), 499));
+    req.on('close', () => {
+      if (!req.complete && !settled) {
+        fail(new Error('Upload connection closed before completing.'), 499);
+      }
+    });
+    req.on('error', (err) => fail(err, 500));
+  });
+}
+
+// Stream remote audio URL directly to disk (Zero RAM Buffering, Render 512 MB safe)
+async function downloadAudioUrlToFile(rawUrl, destDir, jobId, maxBytes = MAX_UPLOAD_BYTES) {
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('Invalid audioUrl provided.');
+  }
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error('audioUrl must use http:// or https://.');
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), AUDIO_URL_TIMEOUT_MS);
+
+  let response;
+  try {
+    response = await fetch(parsedUrl.toString(), {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+    });
+  } catch (err) {
+    clearTimeout(timeout);
+    throw new Error(`Failed to fetch audioUrl: ${err?.message || err}`);
+  }
+
+  if (!response.ok || !response.body) {
+    clearTimeout(timeout);
+    throw new Error(`audioUrl returned HTTP ${response.status}.`);
+  }
+
+  const contentType = String(response.headers.get('content-type') || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  const urlBase = path.basename(parsedUrl.pathname || '') || 'remote_audio.mp3';
+  const parsedName = parseUploadFilename(urlBase);
+  let ext = parsedName.ext;
+  if (!ALLOWED_AUDIO_EXTS.has(ext) && CONTENT_TYPE_EXT_MAP[contentType]) {
+    ext = CONTENT_TYPE_EXT_MAP[contentType];
+  }
+  if (!ALLOWED_AUDIO_EXTS.has(ext)) {
+    ext = '.mp3';
+  }
+
+  const rawPath = path.join(destDir, `${jobId}_url${ext}`);
+  const out = createWriteStream(rawPath);
+  const reader = response.body.getReader();
+  let receivedBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      receivedBytes += value.byteLength;
+      if (receivedBytes > maxBytes) {
+        throw new Error(`Remote audio exceeds maximum size of ${formatBytes(maxBytes)}.`);
+      }
+      if (!out.write(Buffer.from(value))) {
+        await new Promise((resolve) => out.once('drain', resolve));
+      }
+    }
+    await new Promise((resolve, reject) => {
+      out.end((err) => (err ? reject(err) : resolve()));
+    });
+    if (receivedBytes < 100) {
+      throw new Error('Downloaded audio file from audioUrl is empty or invalid.');
+    }
+    return {
+      rawPath,
+      ext,
+      filename: parsedName.base,
+      bytes: receivedBytes,
+    };
+  } catch (err) {
+    out.destroy();
+    await fs.unlink(rawPath).catch(() => {});
+    throw err;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 // Single-threaded ffmpeg compression & normalization (24 kHz mono 48 kbps MP3 — Render 512 MB safe)
@@ -497,7 +1056,8 @@ function parseUploadFilename(rawHeader) {
 
 // Normalize single or multi-number input safely (fixes 10-digit Indian numbers starting with "91")
 function normalizePhoneNumbers(rawInput) {
-  const tokens = String(rawInput || '')
+  const flatInput = Array.isArray(rawInput) ? rawInput.join(',') : String(rawInput || '');
+  const tokens = flatInput
     .split(/[\n,;]+/)
     .map((s) => s.trim())
     .filter(Boolean);
@@ -1112,7 +1672,17 @@ function cancellableDelay(ms) {
 }
 
 // 9. Place Single Outgoing Call — Starts Audio ONLY When Answered & Tracks Exact Listen Duration
-function placeSingleCall(jid, audioPath) {
+function placeSingleCall(jid, audioPath, options = {}) {
+  const ringTimeoutMs = Math.max(
+    10_000,
+    Math.min(90_000, Number(options.ringTimeoutMs) || DEFAULT_RING_TIMEOUT_SEC * 1000)
+  );
+  const maxCallTimeoutMs = Math.max(
+    15_000,
+    Math.min(900_000, Number(options.maxCallTimeoutMs) || DEFAULT_MAX_CALL_SEC * 1000)
+  );
+  const statusPrefix = options.statusPrefix || '';
+
   return new Promise(async (resolve) => {
     let finished = false;
     let hasStartedPlayback = false;
@@ -1161,7 +1731,7 @@ function placeSingleCall(jid, audioPath) {
       const call = await calls.place(jid);
       activeCall = call;
 
-      if (campaignState.cancelled) {
+      if (campaignState.cancelled || activeJob?.cancelled) {
         try {
           Promise.resolve(call.hangup()).catch(() => {});
         } catch {}
@@ -1180,7 +1750,7 @@ function placeSingleCall(jid, audioPath) {
           clearTimeout(ringTimeout);
           ringTimeout = null;
         }
-        campaignState.statusText = `Call ${campaignState.currentCall}/${campaignState.totalCalls}: Answered — speaking...`;
+        campaignState.statusText = `${statusPrefix}Call ${campaignState.currentCall}/${campaignState.totalCalls}: Answered — speaking...`;
 
         warmupTimer = setTimeout(() => {
           if (finished || !activePlayer) return;
@@ -1198,13 +1768,13 @@ function placeSingleCall(jid, audioPath) {
 
       ringTimeout = setTimeout(() => {
         if (!hasStartedPlayback) {
-          campaignState.statusText = `Call ${campaignState.currentCall}/${campaignState.totalCalls}: No answer (timed out).`;
+          campaignState.statusText = `${statusPrefix}Call ${campaignState.currentCall}/${campaignState.totalCalls}: No answer (timed out).`;
           try {
             Promise.resolve(call.hangup()).catch(() => {});
           } catch {}
           cleanup('no_answer');
         }
-      }, 45_000);
+      }, ringTimeoutMs);
 
       player.on(AudioPlayerStatus.Playing, () => {
         enteredPlaying = true;
@@ -1254,18 +1824,36 @@ function placeSingleCall(jid, audioPath) {
           Promise.resolve(call.hangup()).catch(() => {});
         } catch {}
         cleanup('max_timeout');
-      }, 900_000);
+      }, maxCallTimeoutMs);
     } catch (err) {
       cleanup(`error: ${err?.message || err}`);
     }
   });
 }
 
-// 10. Instant Cancel Helper
-function cancelActiveCampaign() {
+// 10. Instant Cancel Helper (Cancels active job and optionally clears the entire queue)
+function cancelActiveCampaign(clearQueue = true) {
   campaignState.cancelled = true;
   campaignState.nextCallAt = null;
   campaignState.statusText = 'Cancelled by user.';
+
+  if (activeJob) {
+    activeJob.cancelled = true;
+  }
+
+  if (clearQueue && callJobQueue.length > 0) {
+    while (callJobQueue.length > 0) {
+      const queued = callJobQueue.shift();
+      queued.cancelled = true;
+      queued.status = 'cancelled';
+      queued.completedAt = new Date().toISOString();
+      queued.error = 'Cancelled from dashboard.';
+      cleanupJobTempFiles(queued).catch(() => {});
+      saveJobHistory(queued);
+      deliverWebhook(queued).catch(() => {});
+    }
+    campaignState.queueLength = 0;
+  }
 
   try {
     activePlayer?.stop();
@@ -1285,7 +1873,7 @@ function cancelActiveCampaign() {
 }
 
 // Helper to record the 5-minute Last Called Contact Summary (overwrites previous contact)
-function recordLastCallSummary(fullNumber, result) {
+function recordLastCallSummary(fullNumber, result, source = 'ui', callerTag = '') {
   let statusLabel = 'Unanswered';
   let statusType = 'warn';
 
@@ -1313,6 +1901,8 @@ function recordLastCallSummary(fullNumber, result) {
   const now = Date.now();
   lastCallSummary = {
     phone: `+${fullNumber}`,
+    source: source === 'api' ? 'api' : 'ui',
+    callerTag: String(callerTag || '').trim().slice(0, 60),
     answered: result.answered,
     listenedSec: result.listenedSec,
     completedAudio: result.completedAudio,
@@ -1320,6 +1910,632 @@ function recordLastCallSummary(fullNumber, result) {
     statusType,
     timestamp: formatISTTime(new Date(now)),
     expiresAt: now + LAST_CALL_TTL_MS,
+  };
+
+  const tagPrefix =
+    source === 'api'
+      ? callerTag
+        ? `[API:${callerTag}]`
+        : '[API]'
+      : '[Manual]';
+  const listenPart = result.answered ? ` (${result.listenedSec}s)` : '';
+  pushOutgoingLog(`${tagPrefix} +${fullNumber} — ${statusLabel}${listenPart}`);
+}
+
+// ---------------------------------------------------------------------------
+// Unified Call Queue Engine (Shared by Web UI & Server-to-Server API)
+// ---------------------------------------------------------------------------
+function pruneJobHistory() {
+  const now = Date.now();
+  for (const [id, entry] of jobHistory.entries()) {
+    if (entry.expiresAt && now >= entry.expiresAt) {
+      jobHistory.delete(id);
+    }
+  }
+  while (jobHistory.size > MAX_JOB_HISTORY) {
+    const oldestKey = jobHistory.keys().next().value;
+    jobHistory.delete(oldestKey);
+  }
+  for (const [idemKey, jobId] of idempotencyMap.entries()) {
+    const stillActive = activeJob?.id === jobId;
+    const stillQueued = callJobQueue.some((j) => j.id === jobId);
+    if (!stillActive && !stillQueued && !jobHistory.has(jobId)) {
+      idempotencyMap.delete(idemKey);
+    }
+  }
+}
+
+function serializeJob(job, queuePosition = 0) {
+  return {
+    jobId: job.id,
+    source: job.source,
+    callerTag: job.callerTag || null,
+    status: job.status,
+    queuePosition,
+    audioMode: job.audioMode,
+    audioLabel: job.audioLabel,
+    engine: job.audioMode === 'tts' ? job.engine : null,
+    voice: job.audioMode === 'tts' ? job.voice : null,
+    uniqueNumbers: job.phoneNumbers.length,
+    repeatCount: job.repeatCount,
+    delayMs: job.delayMs,
+    ringTimeoutSec: Math.round(job.ringTimeoutMs / 1000),
+    maxCallDurationSec: Math.round(job.maxCallTimeoutMs / 1000),
+    followUpOnMissed: job.followUpOnMissed,
+    followUpOnAnswered: job.followUpOnAnswered,
+    totalCalls: job.callQueue.length,
+    completedCalls: job.results.length,
+    answeredCalls: job.results.filter((r) => r.answered).length,
+    missedCalls: job.results.filter((r) => !r.answered && r.reason !== 'cancelled').length,
+    createdAt: job.createdAt,
+    startedAt: job.startedAt || null,
+    completedAt: job.completedAt || null,
+    error: job.error || null,
+    webhookStatus: job.webhookStatus || null,
+    metadata: job.metadata || null,
+    results: job.results,
+  };
+}
+
+function saveJobHistory(job) {
+  pruneJobHistory();
+  const snapshot = serializeJob(job, 0);
+  snapshot.expiresAt = Date.now() + JOB_HISTORY_TTL_MS;
+  jobHistory.set(job.id, snapshot);
+}
+
+function findJobSnapshot(jobId) {
+  pruneJobHistory();
+  if (activeJob && activeJob.id === jobId) {
+    return serializeJob(activeJob, 0);
+  }
+  const qIdx = callJobQueue.findIndex((j) => j.id === jobId);
+  if (qIdx >= 0) {
+    return serializeJob(callJobQueue[qIdx], qIdx + 1);
+  }
+  const hist = jobHistory.get(jobId);
+  if (hist) {
+    const { expiresAt, ...clean } = hist;
+    return clean;
+  }
+  return null;
+}
+
+async function cleanupJobTempFiles(job) {
+  if (!job) return;
+  if (job.rawAudioPath) {
+    await fs.unlink(job.rawAudioPath).catch(() => {});
+    job.rawAudioPath = null;
+  }
+  if (job.audioPath && job.audioPath !== AUDIO_PATH) {
+    await fs.unlink(job.audioPath).catch(() => {});
+  }
+}
+
+async function deliverWebhook(job) {
+  if (!job?.webhookUrl) return;
+  let targetUrl;
+  try {
+    targetUrl = new URL(job.webhookUrl);
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') return;
+  } catch {
+    job.webhookStatus = 'invalid_url';
+    return;
+  }
+
+  const payload = JSON.stringify({
+    event: 'call.completed',
+    timestamp: new Date().toISOString(),
+    job: serializeJob(job, 0),
+  });
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'User-Agent': 'MeenaMarketing-VoiceAPI/1.0',
+    'X-Meena-Event': 'call.completed',
+    'X-Meena-Job-Id': job.id,
+  };
+
+  if (job.webhookSecret) {
+    headers['X-Meena-Signature'] = crypto
+      .createHmac('sha256', job.webhookSecret)
+      .update(payload)
+      .digest('hex');
+  }
+
+  for (let attempt = 0; attempt <= WEBHOOK_MAX_RETRIES; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), WEBHOOK_TIMEOUT_MS);
+    try {
+      const res = await fetch(targetUrl.toString(), {
+        method: 'POST',
+        headers,
+        body: payload,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+      if (res.ok) {
+        job.webhookStatus = `delivered (${res.status})`;
+        saveJobHistory(job);
+        return;
+      }
+      job.webhookStatus = `http_${res.status}`;
+    } catch (err) {
+      clearTimeout(timer);
+      job.webhookStatus = `error: ${err?.message || err}`;
+    }
+    if (attempt < WEBHOOK_MAX_RETRIES && !isShuttingDown) {
+      await new Promise((r) => setTimeout(r, (attempt + 1) * 2500));
+    }
+  }
+  saveJobHistory(job);
+}
+
+async function prepareJobAudio(job) {
+  await ensureTempDirs();
+
+  if (job.audioMode === 'ui_ready') {
+    if (job.audioPath && job.audioPath !== AUDIO_PATH) {
+      await fs.access(job.audioPath);
+      return job.audioPath;
+    }
+    await fs.access(AUDIO_PATH);
+    return AUDIO_PATH;
+  }
+
+  const outPath = path.join(JOBS_DIR, `${job.id}.mp3`);
+  const tmpOutPath = path.join(JOBS_DIR, `${job.id}.tmp.mp3`);
+
+  if (job.audioMode === 'tts') {
+    const useGoogle = job.engine === 'google';
+    if (useGoogle) {
+      const lang = job.voice.startsWith('en') ? 'en' : 'ta';
+      await generateGoogleTTSToFile(job.text, lang, tmpOutPath);
+    } else {
+      try {
+        await generateEdgeTTSToFile(job.text, job.voice, tmpOutPath);
+      } catch (edgeErr) {
+        if (!job.fallbackToGoogle) throw edgeErr;
+        const lang = job.voice.startsWith('en') ? 'en' : 'ta';
+        await generateGoogleTTSToFile(job.text, lang, tmpOutPath);
+        job.engine = 'google (fallback)';
+      }
+    }
+    await fs.rename(tmpOutPath, outPath);
+    const stat = await fs.stat(outPath);
+    job.audioPath = outPath;
+    job.audioLabel = `TTS (${job.engine === 'google' ? 'Google' : job.engine}, ${job.voice}, ${formatBytes(stat.size)})`;
+    return outPath;
+  }
+
+  if (job.audioMode === 'url') {
+    const dl = await downloadAudioUrlToFile(job.audioUrl, JOBS_DIR, job.id, MAX_UPLOAD_BYTES);
+    job.rawAudioPath = dl.rawPath;
+    try {
+      const { compressed } = await compressAudioForVoIP(dl.rawPath, tmpOutPath, dl.ext);
+      await fs.rename(tmpOutPath, outPath);
+      const stat = await fs.stat(outPath);
+      job.audioPath = outPath;
+      job.audioLabel = compressed
+        ? `URL Audio: ${dl.filename} (${formatBytes(dl.bytes)} → ${formatBytes(stat.size)})`
+        : `URL Audio: ${dl.filename} (${formatBytes(stat.size)})`;
+      return outPath;
+    } finally {
+      await fs.unlink(dl.rawPath).catch(() => {});
+      job.rawAudioPath = null;
+    }
+  }
+
+  if (job.audioMode === 'upload') {
+    if (!job.rawAudioPath) throw new Error('Uploaded audio file missing.');
+    try {
+      const { compressed } = await compressAudioForVoIP(
+        job.rawAudioPath,
+        tmpOutPath,
+        job.rawAudioExt || '.mp3'
+      );
+      await fs.rename(tmpOutPath, outPath);
+      const stat = await fs.stat(outPath);
+      job.audioPath = outPath;
+      job.audioLabel = compressed
+        ? `Uploaded: ${job.rawFilename || 'audio'} (${formatBytes(job.rawAudioBytes || 0)} → ${formatBytes(stat.size)})`
+        : `Uploaded: ${job.rawFilename || 'audio'} (${formatBytes(stat.size)})`;
+      return outPath;
+    } finally {
+      await fs.unlink(job.rawAudioPath).catch(() => {});
+      job.rawAudioPath = null;
+    }
+  }
+
+  throw new Error(`Unsupported audio mode: ${job.audioMode}`);
+}
+
+function buildActiveJobInfo(job, currentPhone = null) {
+  if (!job) return null;
+  return {
+    jobId: job.id,
+    source: job.source,
+    callerTag: job.callerTag || '',
+    audioMode: job.audioMode,
+    audioLabel: job.audioLabel || 'Preparing audio...',
+    engine: job.audioMode === 'tts' ? job.engine : null,
+    voice: job.audioMode === 'tts' ? job.voice : null,
+    textPreview:
+      job.audioMode === 'tts' && job.text
+        ? job.text.length > 180
+          ? `${job.text.slice(0, 180)}…`
+          : job.text
+        : '',
+    currentPhone: currentPhone ? `+${currentPhone}` : '',
+    uniqueNumbers: job.phoneNumbers.length,
+    repeatCount: job.repeatCount,
+    delayLabel: formatDelayLabel(job.delayMs),
+    ringTimeoutSec: Math.round(job.ringTimeoutMs / 1000),
+    followUpOnMissed: job.followUpOnMissed,
+    followUpOnAnswered: job.followUpOnAnswered,
+    audioReady: Boolean(activeCallAudioPath && job.source === 'api'),
+    audioVersion: activeCallAudioVersion,
+  };
+}
+
+function enqueueCallJob(job) {
+  callJobQueue.push(job);
+  campaignState.queueLength = callJobQueue.length;
+  if (job.idempotencyKey) {
+    idempotencyMap.set(job.idempotencyKey, job.id);
+  }
+  const pos = activeJob ? callJobQueue.length : 0;
+  setImmediate(() => processCallQueue());
+  return pos;
+}
+
+async function processCallQueue() {
+  if (isProcessingQueue || isShuttingDown) return;
+  isProcessingQueue = true;
+
+  try {
+    while (callJobQueue.length > 0 && !isShuttingDown) {
+      const job = callJobQueue.shift();
+      if (job.cancelled) continue;
+
+      activeJob = job;
+      activeCallAudioPath = null;
+      activeCallAudioVersion = 0;
+      const totalCalls = job.callQueue.length;
+      const prefix =
+        job.source === 'api'
+          ? job.callerTag
+            ? `[API • ${job.callerTag}] `
+            : '[API] '
+          : '';
+
+      job.status = 'preparing_audio';
+      job.startedAt = new Date().toISOString();
+
+      campaignState = {
+        running: true,
+        cancelled: false,
+        source: job.source,
+        jobId: job.id,
+        currentCall: 0,
+        totalCalls,
+        queueLength: callJobQueue.length,
+        nextCallAt: null,
+        statusText:
+          job.audioMode === 'ui_ready'
+            ? `${prefix}Initializing call sequence...`
+            : `${prefix}Preparing ${job.audioMode === 'tts' ? 'TTS audio' : 'audio file'}...`,
+        activeJobInfo: buildActiveJobInfo(job, job.callQueue[0]),
+      };
+
+      try {
+        // Prepare isolated audio file for this job (TTS / URL download / ffmpeg compress)
+        const resolvedAudioPath = await prepareJobAudio(job);
+
+        if (job.cancelled || campaignState.cancelled || isShuttingDown) {
+          job.status = 'cancelled';
+          continue;
+        }
+
+        if (job.source === 'api') {
+          activeCallAudioPath = resolvedAudioPath;
+          activeCallAudioVersion = Date.now();
+        }
+        campaignState.activeJobInfo = buildActiveJobInfo(job, job.callQueue[0]);
+
+        job.status = 'in_progress';
+
+        for (let i = 0; i < totalCalls; i++) {
+          if (job.cancelled || campaignState.cancelled || isShuttingDown) break;
+
+          // Wait politely if an incoming auto-answer call is currently active on the line
+          while (activeIncomingCalls > 0 && !job.cancelled && !campaignState.cancelled && !isShuttingDown) {
+            campaignState.statusText = `${prefix}Waiting for active incoming call to finish...`;
+            await cancellableDelay(1_000);
+          }
+          if (job.cancelled || campaignState.cancelled || isShuttingDown) break;
+
+          if (connectionStatus !== 'connected') {
+            job.error = `WhatsApp disconnected before call ${i + 1} of ${totalCalls}.`;
+            campaignState.statusText = `${prefix}Paused/Stopped: ${job.error}`;
+            break;
+          }
+
+          const fullNumber = job.callQueue[i];
+          const jid = `${fullNumber}@s.whatsapp.net`;
+
+          campaignState.currentCall = i + 1;
+          campaignState.queueLength = callJobQueue.length;
+          campaignState.nextCallAt = null;
+          campaignState.statusText = `${prefix}Dialing call ${i + 1} of ${totalCalls} (+${fullNumber})...`;
+          campaignState.activeJobInfo = buildActiveJobInfo(job, fullNumber);
+
+          const result = await placeSingleCall(jid, resolvedAudioPath, {
+            ringTimeoutMs: job.ringTimeoutMs,
+            maxCallTimeoutMs: job.maxCallTimeoutMs,
+            statusPrefix: prefix,
+          });
+
+          // Record into the 5-minute Last Called Contact card, top counters & Live Log
+          recordLastCallSummary(fullNumber, result, job.source, job.callerTag);
+
+          let followUpSent = false;
+          const activeFollowUpText = job.followUpText || followUpText;
+
+          // Optional WhatsApp text follow-up for unanswered outgoing calls
+          if (
+            job.followUpOnMissed &&
+            !result.answered &&
+            result.reason !== 'cancelled' &&
+            connectionStatus === 'connected'
+          ) {
+            followUpSent = await sendFollowUpMessage(jid, activeFollowUpText);
+          }
+
+          // Optional WhatsApp text follow-up for answered outgoing calls (API feature)
+          if (
+            job.followUpOnAnswered &&
+            result.answered &&
+            connectionStatus === 'connected'
+          ) {
+            followUpSent = await sendFollowUpMessage(jid, activeFollowUpText);
+          }
+
+          job.results.push({
+            attempt: i + 1,
+            phone: `+${fullNumber}`,
+            answered: result.answered,
+            completedAudio: result.completedAudio,
+            listenedSec: result.listenedSec,
+            reason: result.reason,
+            followUpSent,
+            timestamp: new Date().toISOString(),
+          });
+
+          if (i + 1 < totalCalls && !job.cancelled && !campaignState.cancelled && !isShuttingDown) {
+            campaignState.nextCallAt = Date.now() + job.delayMs;
+            campaignState.queueLength = callJobQueue.length;
+            campaignState.statusText = `${prefix}Call ${i + 1} ended. Waiting for call ${i + 2} of ${totalCalls}...`;
+            await cancellableDelay(job.delayMs);
+          }
+        }
+
+        campaignState.nextCallAt = null;
+        if (job.cancelled || campaignState.cancelled) {
+          job.status = 'cancelled';
+          campaignState.statusText = `${prefix}Cancelled by user.`;
+        } else if (job.error) {
+          job.status = 'failed';
+        } else {
+          job.status = 'completed';
+          if (job.source === 'api') sessionStats.apiJobsCompleted += 1;
+          campaignState.statusText = `${prefix}Completed all ${totalCalls} call(s).`;
+        }
+      } catch (err) {
+        job.status = 'failed';
+        job.error = err?.message || 'Unexpected error during call job.';
+        campaignState.statusText = `${prefix}Error: ${job.error}`;
+        pushOutgoingLog(`${prefix}Job ${job.id} failed: ${job.error}`);
+      } finally {
+        job.completedAt = new Date().toISOString();
+        activeCallAudioPath = null;
+        activeCallAudioVersion = 0;
+        await cleanupJobTempFiles(job).catch(() => {});
+        saveJobHistory(job);
+        deliverWebhook(job).catch(() => {});
+        activeJob = null;
+        campaignState.queueLength = callJobQueue.length;
+      }
+    }
+  } finally {
+    isProcessingQueue = false;
+    campaignState.running = false;
+    campaignState.cancelled = false;
+    campaignState.source = null;
+    campaignState.jobId = null;
+    campaignState.nextCallAt = null;
+    campaignState.queueLength = callJobQueue.length;
+    campaignState.activeJobInfo = null;
+  }
+}
+
+// Parse & validate detailed call settings shared across /api/v1/calls/* endpoints
+function buildApiCallJob({
+  rawSettings = {},
+  audioMode,
+  text = '',
+  audioUrl = '',
+  uploadFile = null,
+  headerIdempotencyKey = '',
+}) {
+  const phoneInput =
+    rawSettings.phones !== undefined
+      ? rawSettings.phones
+      : rawSettings.phone !== undefined
+      ? rawSettings.phone
+      : rawSettings.phoneNumber !== undefined
+      ? rawSettings.phoneNumber
+      : rawSettings.to;
+
+  const phoneNumbers = normalizePhoneNumbers(phoneInput);
+  if (phoneNumbers.length === 0) {
+    const err = new Error('Provide at least one valid phone number in "phone" or "phones".');
+    err.statusCode = 400;
+    throw err;
+  }
+
+  const repeatCount = Math.max(
+    1,
+    Math.min(100, parseInt(rawSettings.repeatCount ?? rawSettings.repeat ?? 1, 10) || 1)
+  );
+
+  let delayMs;
+  if (rawSettings.delaySeconds !== undefined && rawSettings.delaySeconds !== '') {
+    delayMs = Math.max(3000, Math.round((parseFloat(rawSettings.delaySeconds) || 0) * 1000));
+  } else {
+    const delayValue = Math.max(0, parseFloat(rawSettings.delayValue ?? rawSettings.delay ?? 10) || 0);
+    const delayUnit = String(rawSettings.delayUnit || 'seconds').toLowerCase();
+    const unitMs =
+      delayUnit === 'hours' ? 3_600_000 : delayUnit === 'minutes' ? 60_000 : 1_000;
+    delayMs = Math.max(3000, Math.round(delayValue * unitMs));
+  }
+
+  const ringTimeoutSec = Math.max(
+    10,
+    Math.min(90, parseInt(rawSettings.ringTimeoutSec ?? DEFAULT_RING_TIMEOUT_SEC, 10) || DEFAULT_RING_TIMEOUT_SEC)
+  );
+  const maxCallDurationSec = Math.max(
+    15,
+    Math.min(900, parseInt(rawSettings.maxCallDurationSec ?? DEFAULT_MAX_CALL_SEC, 10) || DEFAULT_MAX_CALL_SEC)
+  );
+
+  const followUpOnMissed = parseBool(
+    rawSettings.followUpOnMissed ?? rawSettings.sendFollowUpOnMissed,
+    false
+  );
+  const followUpOnAnswered = parseBool(
+    rawSettings.followUpOnAnswered ?? rawSettings.sendFollowUpOnAnswered,
+    false
+  );
+  const customFollowUpText = String(rawSettings.followUpText || '').trim().slice(0, 1000);
+  const webhookUrl = String(rawSettings.webhookUrl || '').trim().slice(0, 500);
+  const webhookSecret = String(rawSettings.webhookSecret || '').trim().slice(0, 200);
+  const callerTag = String(rawSettings.callerTag || rawSettings.label || '').trim().slice(0, 60);
+  const idempotencyKey = String(
+    rawSettings.idempotencyKey || headerIdempotencyKey || ''
+  )
+    .trim()
+    .slice(0, 128);
+
+  let metadata = null;
+  if (rawSettings.metadata !== undefined && rawSettings.metadata !== null && rawSettings.metadata !== '') {
+    if (typeof rawSettings.metadata === 'string') {
+      try {
+        metadata = JSON.parse(rawSettings.metadata);
+      } catch {
+        metadata = { raw: rawSettings.metadata.slice(0, 500) };
+      }
+    } else if (typeof rawSettings.metadata === 'object') {
+      metadata = rawSettings.metadata;
+    }
+  }
+
+  let cleanText = '';
+  let engine = 'edge';
+  let voice = 'ta-IN-PallaviNeural';
+  let fallbackToGoogle = true;
+  let audioLabel = 'API Audio';
+
+  if (audioMode === 'tts') {
+    cleanText = String(text || rawSettings.text || rawSettings.message || '').trim();
+    if (!cleanText) {
+      const err = new Error('Provide "text" for text-to-speech call.');
+      err.statusCode = 400;
+      throw err;
+    }
+    if (cleanText.length > MAX_TTS_CHARS) {
+      const err = new Error(
+        `Text is too long (${cleanText.length} chars). Maximum allowed is ${MAX_TTS_CHARS} characters.`
+      );
+      err.statusCode = 400;
+      throw err;
+    }
+    engine = String(rawSettings.engine || 'edge').toLowerCase() === 'google' ? 'google' : 'edge';
+    voice = String(rawSettings.voice || (engine === 'google' ? 'ta' : 'ta-IN-PallaviNeural')).trim();
+    fallbackToGoogle = parseBool(rawSettings.fallbackToGoogle, true);
+    audioLabel = `TTS (${engine === 'google' ? 'Google' : 'Edge'}, ${voice})`;
+  } else if (audioMode === 'url') {
+    const cleanUrl = String(audioUrl || rawSettings.audioUrl || '').trim();
+    if (!cleanUrl) {
+      const err = new Error('Provide "audioUrl" or upload an audio file.');
+      err.statusCode = 400;
+      throw err;
+    }
+    try {
+      const u = new URL(cleanUrl);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') throw new Error();
+    } catch {
+      const err = new Error('audioUrl must be a valid http:// or https:// URL.');
+      err.statusCode = 400;
+      throw err;
+    }
+    audioUrl = cleanUrl;
+    audioLabel = `URL Audio (${path.basename(new URL(cleanUrl).pathname) || 'remote'})`;
+  } else if (audioMode === 'upload') {
+    if (!uploadFile?.tempPath) {
+      const err = new Error('No audio file received.');
+      err.statusCode = 400;
+      throw err;
+    }
+    audioLabel = `Uploaded: ${uploadFile.filename} (${formatBytes(uploadFile.bytes)})`;
+  }
+
+  const callQueue = [];
+  for (let r = 0; r < repeatCount; r++) {
+    for (const num of phoneNumbers) {
+      callQueue.push(num);
+    }
+  }
+
+  const id = uploadFile?.jobId || generateJobId('api');
+
+  return {
+    id,
+    source: 'api',
+    callerTag,
+    status: 'queued',
+    cancelled: false,
+    audioMode,
+    audioLabel,
+    text: cleanText,
+    engine,
+    voice,
+    fallbackToGoogle,
+    audioUrl,
+    rawAudioPath: uploadFile?.tempPath || null,
+    rawAudioExt: uploadFile?.ext || null,
+    rawFilename: uploadFile?.filename || null,
+    rawAudioBytes: uploadFile?.bytes || 0,
+    audioPath: null,
+    phoneNumbers,
+    callQueue,
+    repeatCount,
+    delayMs,
+    ringTimeoutMs: ringTimeoutSec * 1000,
+    maxCallTimeoutMs: maxCallDurationSec * 1000,
+    followUpOnMissed,
+    followUpOnAnswered,
+    followUpText: customFollowUpText,
+    webhookUrl,
+    webhookSecret,
+    webhookStatus: webhookUrl ? 'pending' : null,
+    idempotencyKey,
+    metadata,
+    results: [],
+    createdAt: new Date().toISOString(),
+    startedAt: null,
+    completedAt: null,
+    error: null,
   };
 }
 
@@ -1358,7 +2574,367 @@ app.get('/icon.svg', (_req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// API Endpoints
+// Server-to-Server External Voice Call API Endpoints (/api/v1/*)
+// ---------------------------------------------------------------------------
+app.get('/api/v1/health', requireApiAuth, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({
+    ok: true,
+    connectionStatus,
+    apiEnabled,
+    uptimeSec: Math.round(process.uptime()),
+    activeJob: activeJob ? serializeJob(activeJob, 0) : null,
+    queueLength: callJobQueue.length,
+    maxQueueLength: MAX_QUEUED_JOBS,
+    sessionStats,
+    memory: getMemoryStatsMB(),
+  });
+});
+
+// Shared handler for TTS JSON call requests
+async function handleApiTextCall(req, res) {
+  if (!apiEnabled) {
+    return res.status(503).json({
+      ok: false,
+      error: 'External API is currently paused from the dashboard.',
+    });
+  }
+  if (connectionStatus !== 'connected') {
+    return res.status(503).json({
+      ok: false,
+      error: `WhatsApp is not connected (status: ${connectionStatus}).`,
+    });
+  }
+
+  const idemKey = String(
+    req.body?.idempotencyKey || req.headers['idempotency-key'] || ''
+  ).trim();
+  if (idemKey && idempotencyMap.has(idemKey)) {
+    const existing = findJobSnapshot(idempotencyMap.get(idemKey));
+    if (existing) {
+      return res.status(200).json({
+        ok: true,
+        duplicate: true,
+        jobId: existing.jobId,
+        status: existing.status,
+        queuePosition: existing.queuePosition,
+        totalCalls: existing.totalCalls,
+        statusUrl: `/api/v1/calls/${existing.jobId}`,
+      });
+    }
+  }
+
+  if (callJobQueue.length >= MAX_QUEUED_JOBS) {
+    return res.status(429).json({
+      ok: false,
+      error: `Call queue is full (${MAX_QUEUED_JOBS} jobs waiting). Retry later.`,
+    });
+  }
+
+  try {
+    const job = buildApiCallJob({
+      rawSettings: req.body || {},
+      audioMode: 'tts',
+      headerIdempotencyKey: idemKey,
+    });
+    const queuePosition = enqueueCallJob(job);
+
+    return res.status(202).json({
+      ok: true,
+      jobId: job.id,
+      status: job.status,
+      queuePosition,
+      totalCalls: job.callQueue.length,
+      uniqueNumbers: job.phoneNumbers.length,
+      statusUrl: `/api/v1/calls/${job.id}`,
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({
+      ok: false,
+      error: err.message || 'Invalid TTS call request.',
+    });
+  }
+}
+
+// Shared handler for Audio call requests (multipart/form-data, raw binary stream, or JSON audioUrl)
+async function handleApiAudioCall(req, res) {
+  if (!apiEnabled) {
+    return res.status(503).json({
+      ok: false,
+      error: 'External API is currently paused from the dashboard.',
+    });
+  }
+  if (connectionStatus !== 'connected') {
+    return res.status(503).json({
+      ok: false,
+      error: `WhatsApp is not connected (status: ${connectionStatus}).`,
+    });
+  }
+
+  const headerIdem = String(req.headers['idempotency-key'] || '').trim();
+  if (headerIdem && idempotencyMap.has(headerIdem)) {
+    const existing = findJobSnapshot(idempotencyMap.get(headerIdem));
+    if (existing) {
+      return res.status(200).json({
+        ok: true,
+        duplicate: true,
+        jobId: existing.jobId,
+        status: existing.status,
+        queuePosition: existing.queuePosition,
+        totalCalls: existing.totalCalls,
+        statusUrl: `/api/v1/calls/${existing.jobId}`,
+      });
+    }
+  }
+
+  if (callJobQueue.length >= MAX_QUEUED_JOBS) {
+    return res.status(429).json({
+      ok: false,
+      error: `Call queue is full (${MAX_QUEUED_JOBS} jobs waiting). Retry later.`,
+    });
+  }
+
+  const contentType = String(req.headers['content-type'] || '').toLowerCase();
+  const jobId = generateJobId('api');
+  let tempUploadPath = null;
+
+  try {
+    await ensureTempDirs();
+
+    // Mode 1: JSON body with audioUrl
+    if (contentType.includes('application/json')) {
+      const body = req.body || {};
+      const bodyIdem = String(body.idempotencyKey || headerIdem || '').trim();
+      if (bodyIdem && idempotencyMap.has(bodyIdem)) {
+        const existing = findJobSnapshot(idempotencyMap.get(bodyIdem));
+        if (existing) {
+          return res.status(200).json({
+            ok: true,
+            duplicate: true,
+            jobId: existing.jobId,
+            status: existing.status,
+            queuePosition: existing.queuePosition,
+            totalCalls: existing.totalCalls,
+            statusUrl: `/api/v1/calls/${existing.jobId}`,
+          });
+        }
+      }
+
+      const job = buildApiCallJob({
+        rawSettings: body,
+        audioMode: 'url',
+        audioUrl: body.audioUrl,
+        headerIdempotencyKey: bodyIdem,
+      });
+      const queuePosition = enqueueCallJob(job);
+
+      return res.status(202).json({
+        ok: true,
+        jobId: job.id,
+        status: job.status,
+        queuePosition,
+        totalCalls: job.callQueue.length,
+        uniqueNumbers: job.phoneNumbers.length,
+        statusUrl: `/api/v1/calls/${job.id}`,
+      });
+    }
+
+    // Mode 2: multipart/form-data (streamed straight to /tmp with zero RAM buffering)
+    if (contentType.includes('multipart/form-data')) {
+      const { fields, file } = await parseMultipartAudioRequest(
+        req,
+        JOBS_DIR,
+        jobId,
+        MAX_UPLOAD_BYTES
+      );
+      if (file?.tempPath) tempUploadPath = file.tempPath;
+
+      let mergedSettings = { ...fields };
+      if (typeof fields.settings === 'string' && fields.settings.trim()) {
+        try {
+          const parsed = JSON.parse(fields.settings);
+          if (parsed && typeof parsed === 'object') {
+            mergedSettings = { ...parsed, ...mergedSettings };
+          }
+        } catch {
+          const err = new Error('Invalid JSON in multipart "settings" field.');
+          err.statusCode = 400;
+          throw err;
+        }
+      }
+
+      const formIdem = String(mergedSettings.idempotencyKey || headerIdem || '').trim();
+      if (formIdem && idempotencyMap.has(formIdem)) {
+        if (tempUploadPath) await fs.unlink(tempUploadPath).catch(() => {});
+        const existing = findJobSnapshot(idempotencyMap.get(formIdem));
+        if (existing) {
+          return res.status(200).json({
+            ok: true,
+            duplicate: true,
+            jobId: existing.jobId,
+            status: existing.status,
+            queuePosition: existing.queuePosition,
+            totalCalls: existing.totalCalls,
+            statusUrl: `/api/v1/calls/${existing.jobId}`,
+          });
+        }
+      }
+
+      const audioMode = file ? 'upload' : mergedSettings.audioUrl ? 'url' : 'tts';
+      const job = buildApiCallJob({
+        rawSettings: mergedSettings,
+        audioMode,
+        uploadFile: file ? { ...file, jobId } : null,
+        headerIdempotencyKey: formIdem,
+      });
+      tempUploadPath = null; // Ownership transferred to queued job
+      const queuePosition = enqueueCallJob(job);
+
+      return res.status(202).json({
+        ok: true,
+        jobId: job.id,
+        status: job.status,
+        queuePosition,
+        totalCalls: job.callQueue.length,
+        uniqueNumbers: job.phoneNumbers.length,
+        statusUrl: `/api/v1/calls/${job.id}`,
+      });
+    }
+
+    // Mode 3: Raw binary audio stream (settings in X-Call-Settings JSON header or query params)
+    const { base, ext } = parseUploadFilename(req.headers['x-file-name'] || req.query.filename);
+    let resolvedExt = ext;
+    const baseCt = contentType.split(';')[0].trim();
+    if (!ALLOWED_AUDIO_EXTS.has(resolvedExt) && CONTENT_TYPE_EXT_MAP[baseCt]) {
+      resolvedExt = CONTENT_TYPE_EXT_MAP[baseCt];
+    }
+    if (!ALLOWED_AUDIO_EXTS.has(resolvedExt)) {
+      return res.status(400).json({
+        ok: false,
+        error: `Unsupported audio format (${resolvedExt}). Use MP3, M4A, MP4, WAV, OGG, AAC, OPUS, CAF, or WEBM.`,
+      });
+    }
+
+    let rawSettings = { ...req.query };
+    if (req.headers['x-call-settings']) {
+      try {
+        const parsedHeader = JSON.parse(String(req.headers['x-call-settings']));
+        if (parsedHeader && typeof parsedHeader === 'object') {
+          rawSettings = { ...parsedHeader, ...rawSettings };
+        }
+      } catch {
+        return res.status(400).json({
+          ok: false,
+          error: 'Invalid JSON in X-Call-Settings header.',
+        });
+      }
+    }
+
+    tempUploadPath = path.join(JOBS_DIR, `${jobId}_raw${resolvedExt}`);
+    const uploadedBytes = await streamRequestToFile(req, tempUploadPath, MAX_UPLOAD_BYTES);
+
+    const job = buildApiCallJob({
+      rawSettings,
+      audioMode: 'upload',
+      uploadFile: {
+        jobId,
+        filename: base,
+        ext: resolvedExt,
+        tempPath: tempUploadPath,
+        bytes: uploadedBytes,
+      },
+      headerIdempotencyKey: headerIdem,
+    });
+    tempUploadPath = null; // Ownership transferred to queued job
+    const queuePosition = enqueueCallJob(job);
+
+    return res.status(202).json({
+      ok: true,
+      jobId: job.id,
+      status: job.status,
+      queuePosition,
+      totalCalls: job.callQueue.length,
+      uniqueNumbers: job.phoneNumbers.length,
+      statusUrl: `/api/v1/calls/${job.id}`,
+    });
+  } catch (err) {
+    if (tempUploadPath) {
+      await fs.unlink(tempUploadPath).catch(() => {});
+    }
+    return res.status(err.statusCode || 500).json({
+      ok: false,
+      error: err.message || 'Failed to queue audio call.',
+    });
+  }
+}
+
+app.post('/api/v1/calls/text', requireApiAuth, handleApiTextCall);
+app.post('/api/v1/calls/audio', requireApiAuth, handleApiAudioCall);
+
+// Unified endpoint: accepts JSON (text or audioUrl), multipart/form-data, or raw binary audio
+app.post('/api/v1/calls', requireApiAuth, (req, res) => {
+  const ct = String(req.headers['content-type'] || '').toLowerCase();
+  if (ct.includes('application/json') && !req.body?.audioUrl) {
+    return handleApiTextCall(req, res);
+  }
+  return handleApiAudioCall(req, res);
+});
+
+app.get('/api/v1/calls', requireApiAuth, (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  pruneJobHistory();
+  const recent = Array.from(jobHistory.values())
+    .reverse()
+    .slice(0, 20)
+    .map(({ expiresAt, ...clean }) => clean);
+
+  res.json({
+    ok: true,
+    apiEnabled,
+    connectionStatus,
+    activeJob: activeJob ? serializeJob(activeJob, 0) : null,
+    queuedJobs: callJobQueue.map((j, idx) => serializeJob(j, idx + 1)),
+    recentJobs: recent,
+  });
+});
+
+app.get('/api/v1/calls/:jobId', requireApiAuth, (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const snapshot = findJobSnapshot(req.params.jobId);
+  if (!snapshot) {
+    return res.status(404).json({ ok: false, error: 'Call job not found or expired.' });
+  }
+  res.json({ ok: true, job: snapshot });
+});
+
+app.delete('/api/v1/calls/:jobId', requireApiAuth, async (req, res) => {
+  const targetId = req.params.jobId;
+
+  if (activeJob && activeJob.id === targetId) {
+    activeJob.cancelled = true;
+    cancelActiveCampaign(false);
+    return res.json({ ok: true, jobId: targetId, status: 'cancelling' });
+  }
+
+  const qIdx = callJobQueue.findIndex((j) => j.id === targetId);
+  if (qIdx >= 0) {
+    const [removed] = callJobQueue.splice(qIdx, 1);
+    campaignState.queueLength = callJobQueue.length;
+    removed.cancelled = true;
+    removed.status = 'cancelled';
+    removed.completedAt = new Date().toISOString();
+    removed.error = 'Cancelled via API.';
+    await cleanupJobTempFiles(removed).catch(() => {});
+    saveJobHistory(removed);
+    deliverWebhook(removed).catch(() => {});
+    return res.json({ ok: true, jobId: targetId, status: 'cancelled' });
+  }
+
+  return res.status(404).json({ ok: false, error: 'Active or queued job not found.' });
+});
+
+// ---------------------------------------------------------------------------
+// Dashboard API Endpoints
 // ---------------------------------------------------------------------------
 // Lightweight health endpoint for Render Health Checks & uptime monitors
 app.get('/health', (_req, res) => {
@@ -1367,6 +2943,8 @@ app.get('/health', (_req, res) => {
     ok: true,
     uptimeSec: Math.round(process.uptime()),
     connectionStatus,
+    apiEnabled,
+    queueLength: callJobQueue.length,
     memory: getMemoryStatsMB(),
   });
 });
@@ -1391,15 +2969,22 @@ app.get('/api/status', (req, res) => {
     audioVersion,
     audioSourceLabel,
     autoAnswerEnabled,
+    apiEnabled,
+    apiKeyConfigured: Boolean(API_KEY || DASHBOARD_PIN),
+    pinEnabled: Boolean(DASHBOARD_PIN),
     incomingMode,
     customIncomingReady,
     customIncomingVersion,
     customIncomingLabel,
     lastIncomingInfo,
     incomingLog,
+    outgoingLog,
     lastCallSummary,
     sessionStats,
-    campaign: campaignState,
+    campaign: {
+      ...campaignState,
+      queueLength: callJobQueue.length,
+    },
     memory: getMemoryStatsMB(),
   };
 
@@ -1413,6 +2998,7 @@ app.get('/api/status', (req, res) => {
       incomingFollowUpEnabled,
       outgoingMissedFollowUpEnabled,
       followUpText,
+      apiEnabled,
     };
   }
 
@@ -1422,6 +3008,28 @@ app.get('/api/status', (req, res) => {
 app.post('/api/toggle-auto-answer', (req, res) => {
   autoAnswerEnabled = Boolean(req.body.enabled);
   res.json({ ok: true, autoAnswerEnabled });
+});
+
+app.post('/api/toggle-api', (req, res) => {
+  apiEnabled = Boolean(req.body.enabled);
+  res.json({ ok: true, apiEnabled });
+});
+
+// Stream Active API Call Audio to the Web Dashboard Preview Player
+app.get('/api/active-call-audio', async (_req, res) => {
+  if (!activeCallAudioPath) return res.status(404).send('No active API call audio.');
+  try {
+    await fs.access(activeCallAudioPath);
+  } catch {
+    return res.status(404).send('Active API call audio is no longer available.');
+  }
+  res.setHeader('Content-Type', 'audio/mpeg');
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(activeCallAudioPath, (err) => {
+    if (err && !res.headersSent) {
+      res.status(500).send('Unable to stream active call audio.');
+    }
+  });
 });
 
 app.post('/api/incoming-settings', async (req, res) => {
@@ -1573,8 +3181,8 @@ app.post('/api/upload-custom-incoming', async (req, res) => {
 
 // Zero-RAM Streaming Upload for Outgoing Call Audio (Streams straight to /tmp -> compresses via ffmpeg)
 app.post('/api/upload-audio', async (req, res) => {
-  if (campaignState.running) {
-    return res.status(400).json({ error: 'Cannot upload audio while calls are running.' });
+  if (campaignState.running && campaignState.source === 'ui') {
+    return res.status(400).json({ error: 'Cannot upload audio while manual calls are running.' });
   }
   if (isGeneratingAudio) {
     return res.status(429).json({ error: 'Audio processing is already in progress.' });
@@ -1640,7 +3248,7 @@ app.get('/api/audio', async (_req, res) => {
 
 app.post('/api/logout', async (_req, res) => {
   isLoggingOut = true;
-  cancelActiveCampaign();
+  cancelActiveCampaign(true);
   try {
     await sock?.logout();
   } catch {}
@@ -1658,8 +3266,8 @@ app.post('/api/logout', async (_req, res) => {
 });
 
 app.post('/api/generate-audio', async (req, res) => {
-  if (campaignState.running) {
-    return res.status(400).json({ error: 'Cannot generate audio while calls are running.' });
+  if (campaignState.running && campaignState.source === 'ui') {
+    return res.status(400).json({ error: 'Cannot generate audio while manual calls are running.' });
   }
   if (isGeneratingAudio) {
     return res.status(429).json({ error: 'Audio generation is already in progress.' });
@@ -1711,8 +3319,8 @@ app.post('/api/start-calls', async (req, res) => {
   if (!audioReady) {
     return res.status(400).json({ error: 'Generate or upload your audio first.' });
   }
-  if (campaignState.running) {
-    return res.status(400).json({ error: 'A call sequence is already running.' });
+  if (callJobQueue.length >= MAX_QUEUED_JOBS) {
+    return res.status(429).json({ error: 'Call queue is full. Please wait for current calls.' });
   }
 
   const phoneNumbers = normalizePhoneNumbers(req.body.phone);
@@ -1737,73 +3345,69 @@ app.post('/api/start-calls', async (req, res) => {
   }
 
   const totalCalls = callQueue.length;
-
-  campaignState = {
-    running: true,
-    cancelled: false,
-    currentCall: 0,
-    totalCalls,
-    nextCallAt: null,
-    statusText: 'Initializing call sequence...',
-  };
-
-  res.json({ ok: true, totalCalls, uniqueNumbers: phoneNumbers.length });
+  const jobId = generateJobId('ui');
+  const jobAudioCopy = path.join(JOBS_DIR, `${jobId}.mp3`);
 
   try {
-    for (let i = 0; i < totalCalls; i++) {
-      if (campaignState.cancelled || isShuttingDown) break;
-
-      if (connectionStatus !== 'connected') {
-        campaignState.statusText = `Paused/Stopped: WhatsApp disconnected before call ${i + 1} of ${totalCalls}.`;
-        break;
-      }
-
-      const fullNumber = callQueue[i];
-      const jid = `${fullNumber}@s.whatsapp.net`;
-
-      campaignState.currentCall = i + 1;
-      campaignState.nextCallAt = null;
-      campaignState.statusText = `Dialing call ${i + 1} of ${totalCalls} (+${fullNumber})...`;
-
-      const result = await placeSingleCall(jid, AUDIO_PATH);
-
-      // Update the 5-minute Last Called Contact Status (overwrites previous contact)
-      recordLastCallSummary(fullNumber, result);
-
-      // Optional WhatsApp text follow-up for unanswered outgoing calls
-      if (
-        outgoingMissedFollowUpEnabled &&
-        !result.answered &&
-        result.reason !== 'cancelled' &&
-        connectionStatus === 'connected'
-      ) {
-        await sendFollowUpMessage(jid, followUpText);
-      }
-
-      if (i + 1 < totalCalls && !campaignState.cancelled && !isShuttingDown) {
-        campaignState.nextCallAt = Date.now() + delayMs;
-        campaignState.statusText = `Call ${i + 1} ended. Waiting for call ${i + 2} of ${totalCalls}...`;
-        await cancellableDelay(delayMs);
-      }
-    }
-
-    campaignState.nextCallAt = null;
-    if (campaignState.cancelled) {
-      campaignState.statusText = 'Cancelled by user.';
-    } else if (connectionStatus === 'connected') {
-      campaignState.statusText = `Completed all ${totalCalls} call(s).`;
-    }
-  } catch (err) {
-    campaignState.statusText = `Error: ${err.message}`;
-  } finally {
-    campaignState.running = false;
-    campaignState.cancelled = false;
-    campaignState.nextCallAt = null;
+    await ensureTempDirs();
+    await fs.copyFile(AUDIO_PATH, jobAudioCopy);
+  } catch {
+    audioReady = false;
+    return res.status(400).json({ error: 'Audio file expired. Please generate or upload again.' });
   }
+
+  const uiJob = {
+    id: jobId,
+    source: 'ui',
+    callerTag: '',
+    status: 'queued',
+    cancelled: false,
+    audioMode: 'ui_ready',
+    audioLabel: audioSourceLabel,
+    text: '',
+    engine: null,
+    voice: null,
+    fallbackToGoogle: true,
+    audioUrl: '',
+    rawAudioPath: null,
+    rawAudioExt: null,
+    rawFilename: null,
+    rawAudioBytes: 0,
+    audioPath: jobAudioCopy,
+    phoneNumbers,
+    callQueue,
+    repeatCount,
+    delayMs,
+    ringTimeoutMs: DEFAULT_RING_TIMEOUT_SEC * 1000,
+    maxCallTimeoutMs: DEFAULT_MAX_CALL_SEC * 1000,
+    followUpOnMissed: outgoingMissedFollowUpEnabled,
+    followUpOnAnswered: false,
+    followUpText: followUpText,
+    webhookUrl: '',
+    webhookSecret: '',
+    webhookStatus: null,
+    idempotencyKey: '',
+    metadata: null,
+    results: [],
+    createdAt: new Date().toISOString(),
+    startedAt: null,
+    completedAt: null,
+    error: null,
+  };
+
+  const queuePosition = enqueueCallJob(uiJob);
+  res.json({
+    ok: true,
+    jobId,
+    queued: queuePosition > 0,
+    queuePosition,
+    totalCalls,
+    uniqueNumbers: phoneNumbers.length,
+  });
 });
 
 app.post('/api/cancel-calls', (_req, res) => {
-  cancelActiveCampaign();
+  cancelActiveCampaign(true);
   res.json({ ok: true });
 });
 
@@ -1837,6 +3441,8 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       --green: #16a34a;
       --green-bg: rgba(22, 163, 74, 0.14);
       --green-text: #4ade80;
+      --blue-bg: rgba(56, 189, 248, 0.14);
+      --blue-text: #38bdf8;
       --amber-bg: rgba(234, 179, 8, 0.14);
       --amber-text: #facc15;
       --red: #dc2626;
@@ -1868,6 +3474,146 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       background: var(--bg);
       position: relative;
     }
+
+    /* Native Mobile 6-Digit PIN Lock Screen Overlay */
+    .pin-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 100;
+      background: #0b0b0e;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: calc(20px + env(safe-area-inset-top)) 22px calc(24px + env(safe-area-inset-bottom));
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .pin-panel {
+      width: 100%;
+      max-width: 340px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+    .pin-logo {
+      width: 64px;
+      height: 64px;
+      border-radius: 18px;
+      overflow: hidden;
+      box-shadow: 0 10px 28px rgba(22, 163, 74, 0.3);
+      margin-bottom: 16px;
+    }
+    .pin-logo svg { width: 100%; height: 100%; display: block; }
+    .pin-title {
+      font-size: 1.15rem;
+      font-weight: 700;
+      color: var(--text);
+      letter-spacing: -0.015em;
+    }
+    .pin-sub {
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-top: 4px;
+      text-align: center;
+    }
+    .pin-dots {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      margin: 26px 0 10px;
+      height: 22px;
+    }
+    .pin-dot {
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      border: 2px solid #3f3f4a;
+      background: transparent;
+      transition: transform 0.14s ease, background 0.14s ease, border-color 0.14s ease;
+    }
+    .pin-dot.filled {
+      background: var(--green-text);
+      border-color: var(--green-text);
+      transform: scale(1.16);
+      box-shadow: 0 0 12px rgba(74, 222, 128, 0.45);
+    }
+    .pin-dot.error {
+      background: var(--red-text);
+      border-color: var(--red-text);
+      box-shadow: 0 0 12px rgba(248, 113, 113, 0.45);
+    }
+    .pin-dots.shake {
+      animation: pinShake 0.36s cubic-bezier(.36,.07,.19,.97) both;
+    }
+    @keyframes pinShake {
+      10%, 90% { transform: translateX(-4px); }
+      20%, 80% { transform: translateX(6px); }
+      30%, 50%, 70% { transform: translateX(-8px); }
+      40%, 60% { transform: translateX(8px); }
+    }
+    .pin-msg {
+      min-height: 20px;
+      font-size: 0.8rem;
+      font-weight: 500;
+      color: var(--red-text);
+      margin-bottom: 18px;
+      text-align: center;
+    }
+    .pin-msg.info { color: var(--green-text); }
+    .pin-keypad {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px 20px;
+      width: 100%;
+      max-width: 276px;
+    }
+    .pin-key {
+      width: 72px;
+      height: 72px;
+      min-height: 72px;
+      margin: 0 auto;
+      padding: 0;
+      border-radius: 50%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--text);
+      font-size: 1.55rem;
+      font-weight: 600;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      line-height: 1;
+      transition: background 0.1s ease, transform 0.08s ease, border-color 0.1s ease;
+      touch-action: manipulation;
+    }
+    .pin-key:active:not(:disabled) {
+      transform: scale(0.92);
+      background: var(--surface-3);
+      border-color: rgba(74, 222, 128, 0.45);
+    }
+    .pin-key-sub {
+      font-size: 0.54rem;
+      letter-spacing: 0.14em;
+      color: var(--muted);
+      margin-top: 3px;
+      font-weight: 600;
+    }
+    .pin-key.action-key {
+      background: transparent;
+      border-color: transparent;
+      color: var(--muted);
+      font-size: 0.82rem;
+      font-weight: 600;
+    }
+    .pin-key.action-key:active:not(:disabled) {
+      background: var(--surface-2);
+      color: var(--text);
+      border-color: var(--border);
+    }
+    .pin-key svg { width: 24px; height: 24px; display: block; }
 
     /* Sticky Native-Style Mobile App Top Bar (Unified #0b0b0e with Android status bar) */
     .app-header {
@@ -1978,6 +3724,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       font-weight: 600;
     }
     .badge-ok { background: var(--green-bg); color: var(--green-text); border: 1px solid rgba(74,222,128,0.22); }
+    .badge-api { background: var(--blue-bg); color: var(--blue-text); border: 1px solid rgba(56,189,248,0.28); }
     .badge-warn { background: var(--amber-bg); color: var(--amber-text); border: 1px solid rgba(250,204,21,0.22); }
     .badge-err { background: var(--red-bg); color: var(--red-text); border: 1px solid rgba(248,113,113,0.25); }
     .badge-muted { background: #27272a; color: var(--muted); border: 1px solid var(--border); }
@@ -1988,7 +3735,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       justify-content: space-between;
       align-items: center;
       margin-bottom: 12px;
-      gap: 8px;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .conn-bar-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
     }
 
     .stats-strip {
@@ -2045,9 +3799,85 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       font-size: 0.74rem;
       color: #b4b4bd;
       line-height: 1.55;
-      max-height: 180px;
+      max-height: 220px;
       overflow-y: auto;
       white-space: pre-wrap;
+    }
+
+    /* Live Active Call Details Card (Shows full live details for API & Manual calls) */
+    .live-job-card {
+      margin-top: 12px;
+      padding: 13px 14px;
+      background: #171c24;
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      border-radius: 14px;
+    }
+    .live-job-card.manual {
+      background: #141f18;
+      border-color: rgba(74, 222, 128, 0.28);
+    }
+    .live-job-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }
+    .live-job-phone {
+      font-size: 1rem;
+      font-weight: 700;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+    .live-job-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .meta-pill {
+      font-size: 0.72rem;
+      color: #d4d4d8;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid var(--border);
+      padding: 3px 8px;
+      border-radius: 999px;
+    }
+    .live-job-text {
+      margin-top: 8px;
+      padding: 8px 10px;
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 0.8rem;
+      color: #d4d4d8;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .endpoint-list {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .endpoint-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      background: #111115;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.74rem;
+      color: #d4d4d8;
+    }
+    .method-tag {
+      font-weight: 700;
+      color: var(--blue-text);
+      margin-right: 6px;
     }
 
     /* Mobile-App Segmented Control */
@@ -2521,6 +4351,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       color: #e4e4e7;
     }
     .status-box.active { border-left-color: var(--green-text); }
+    .status-box.active-api { border-left-color: var(--blue-text); }
     .countdown { margin-top: 5px; font-weight: 600; color: var(--amber-text); font-size: 0.85rem; }
 
     .last-call-card {
@@ -2543,7 +4374,19 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       letter-spacing: 0.05em;
       color: var(--muted);
       font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
     }
+    .source-chip {
+      font-size: 0.65rem;
+      padding: 2px 6px;
+      border-radius: 999px;
+      font-weight: 700;
+      letter-spacing: 0.03em;
+    }
+    .source-chip.api { background: var(--blue-bg); color: var(--blue-text); border: 1px solid rgba(56,189,248,0.28); }
+    .source-chip.ui { background: var(--green-bg); color: var(--green-text); border: 1px solid rgba(74,222,128,0.25); }
     .last-call-ttl {
       font-size: 0.72rem;
       color: var(--muted);
@@ -2601,6 +4444,59 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   </style>
 </head>
 <body>
+  <!-- Native Mobile 6-Digit PIN Lock Screen -->
+  <div id="pinOverlay" class="pin-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="pinTitle">
+    <div class="pin-panel">
+      <div class="pin-logo" aria-hidden="true">
+        <svg viewBox="0 0 512 512" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <linearGradient id="pinG" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#16a34a"/>
+              <stop offset="100%" stop-color="#15803d"/>
+            </linearGradient>
+          </defs>
+          <rect width="512" height="512" fill="url(#pinG)"/>
+          <path d="M112 388V126h52l92 146 92-146h52v262h-50V212l-74 116h-40l-74-116v176z" fill="#ffffff"/>
+          <circle cx="384" cy="384" r="82" fill="#0b0b0e" stroke="#ffffff" stroke-width="14"/>
+          <path d="M352 356c0 38 30 68 68 68 6 0 12-4 14-10l4-14c1-5-1-10-6-12l-16-7c-4-2-9-1-12 3l-6 7c-13-6-23-16-29-29l7-6c4-3 5-8 3-12l-7-16c-2-5-7-7-12-6l-14 4c-6 2-10 8-10 14z" fill="#4ade80"/>
+        </svg>
+      </div>
+      <div id="pinTitle" class="pin-title">Meena Marketing</div>
+      <div class="pin-sub">Enter 6-digit PIN to unlock</div>
+
+      <div id="pinDots" class="pin-dots" aria-label="PIN progress">
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+        <span class="pin-dot"></span>
+      </div>
+      <div id="pinMsg" class="pin-msg"></div>
+
+      <div class="pin-keypad">
+        <button type="button" class="pin-key" onclick="pinPress('1')">1<span class="pin-key-sub">&nbsp;</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('2')">2<span class="pin-key-sub">ABC</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('3')">3<span class="pin-key-sub">DEF</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('4')">4<span class="pin-key-sub">GHI</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('5')">5<span class="pin-key-sub">JKL</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('6')">6<span class="pin-key-sub">MNO</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('7')">7<span class="pin-key-sub">PQRS</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('8')">8<span class="pin-key-sub">TUV</span></button>
+        <button type="button" class="pin-key" onclick="pinPress('9')">9<span class="pin-key-sub">WXYZ</span></button>
+        <button type="button" class="pin-key action-key" onclick="pinClear()" aria-label="Clear PIN">Clear</button>
+        <button type="button" class="pin-key" onclick="pinPress('0')">0</button>
+        <button type="button" class="pin-key action-key" onclick="pinBackspace()" aria-label="Backspace">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 4H8l-7 8 7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2z"/>
+            <line x1="18" y1="9" x2="12" y2="15"/>
+            <line x1="12" y1="9" x2="18" y2="15"/>
+          </svg>
+        </button>
+      </div>
+    </div>
+  </div>
+
   <div class="app-shell">
     <!-- Sticky Mobile App Header -->
     <header class="app-header">
@@ -2627,6 +4523,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div class="header-actions">
         <button id="installBtn" type="button" class="btn-install hidden" onclick="installPWA()">Install</button>
         <span id="ramPill" class="ram-pill" title="Render 512 MB Free Tier RAM usage">RAM: -- MB</span>
+        <button id="lockBtn" type="button" class="btn-link hidden" onclick="lockApp()" title="Lock dashboard with PIN">Lock</button>
         <button id="logoutBtn" class="btn-link hidden" onclick="logoutWA()">Logout</button>
       </div>
     </header>
@@ -2647,7 +4544,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       <div id="dashSection" class="hidden">
         <div class="conn-bar">
           <span class="badge badge-ok"><span class="dot"></span>Connected Successfully</span>
-          <span id="autoStatusBadge" class="badge badge-ok"><span class="dot"></span>Auto-Answer ON</span>
+          <div class="conn-bar-right">
+            <span id="apiStatusBadge" class="badge badge-api"><span class="dot"></span>API ON</span>
+            <span id="autoStatusBadge" class="badge badge-ok"><span class="dot"></span>Auto-Answer ON</span>
+          </div>
         </div>
 
         <!-- Live Session Counters -->
@@ -2816,10 +4716,28 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
               <div id="countdownText" class="countdown hidden"></div>
             </div>
 
+            <!-- Live Active Call Details Card (Shows full API or Manual call details in real time) -->
+            <div id="liveJobCard" class="live-job-card hidden">
+              <div class="live-job-top">
+                <span id="liveJobSourceBadge" class="badge badge-api"><span class="dot"></span>API Call</span>
+                <span id="liveJobQueueBadge" class="badge badge-muted hidden">0 waiting</span>
+              </div>
+              <div id="liveJobPhone" class="live-job-phone"></div>
+              <div id="liveJobMeta" class="live-job-meta"></div>
+              <div id="liveJobText" class="live-job-text hidden"></div>
+              <div id="liveJobAudioWrap" class="preview-box hidden" style="margin-top:10px;padding:10px;">
+                <div id="liveJobAudioLabel" class="preview-label" style="color:var(--blue-text);">API Call Audio</div>
+                <audio id="liveJobAudioPlayer" controls></audio>
+              </div>
+            </div>
+
             <!-- 5-Minute Auto-Expiring Last Called Contact Status Card -->
             <div id="lastCallCard" class="last-call-card hidden">
               <div class="last-call-top">
-                <span class="last-call-title">Last Called Contact</span>
+                <span class="last-call-title">
+                  Last Called Contact
+                  <span id="lastCallSourceChip" class="source-chip ui">Manual</span>
+                </span>
                 <span id="lastCallTtl" class="last-call-ttl"></span>
               </div>
               <div class="last-call-grid">
@@ -2909,8 +4827,32 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           </div>
         </section>
 
-        <!-- TAB 3: LIVE ACTIVITY LOG -->
+        <!-- TAB 3: LIVE ACTIVITY LOG & SERVER API CONTROL -->
         <section id="tabActivity" class="hidden">
+          <div class="card">
+            <div class="auto-top">
+              <div>
+                <div class="auto-title">Server-to-Server Voice API</div>
+                <div class="auto-sub" id="apiAuthHint">Accept automated audio &amp; TTS call requests from external servers.</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="apiEnabledToggle" checked onchange="toggleApiEnabled()" />
+                <span class="slider"></span>
+              </label>
+            </div>
+            <div class="endpoint-list">
+              <div class="endpoint-row"><span><span class="method-tag">POST</span>/api/v1/calls/text</span><span style="color:var(--muted);">TTS JSON</span></div>
+              <div class="endpoint-row"><span><span class="method-tag">POST</span>/api/v1/calls/audio</span><span style="color:var(--muted);">File / URL</span></div>
+              <div class="endpoint-row"><span><span class="method-tag">GET</span>/api/v1/calls/:jobId</span><span style="color:var(--muted);">Live Status</span></div>
+              <div class="endpoint-row"><span><span class="method-tag">DEL</span>/api/v1/calls/:jobId</span><span style="color:var(--muted);">Cancel Job</span></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="section-title">Outgoing &amp; API Call Log (Last 15 events)</div>
+            <div id="outgoingLogBox" class="mini-log">Waiting for outgoing or API call events...</div>
+          </div>
+
           <div class="card">
             <div class="section-title">Live Incoming Call Log (Last 5 events)</div>
             <div id="incomingLogBox" class="mini-log">Waiting for incoming call events...</div>
@@ -2948,6 +4890,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
   </div>
 
   <script>
+    const SERVER_PIN_REQUIRED = ${Boolean(DASHBOARD_PIN)};
+    const PIN_STORAGE_KEY = 'meena_voice_pin_token';
+    const PIN_LENGTH = 6;
+
     const edgeVoices = [
       { value: 'ta-IN-PallaviNeural', label: 'Tamil — Female (Pallavi)' },
       { value: 'ta-IN-ValluvarNeural', label: 'Tamil — Male (Valluvar)' },
@@ -2970,15 +4916,23 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     let incomingCustomMode = 'tts'; // 'tts' | 'upload'
     let nextCallTimestamp = null;
     let lastAudioVersion = 0;
+    let lastActiveApiAudioVersion = 0;
     let lastCustomInVersion = 0;
     let lastQrVersion = 0;
     let lastCallExpiresAt = null;
     let toggleLockUntil = 0;
+    let apiToggleLockUntil = 0;
     let settingsHydrated = false;
     let pollTimer = null;
     let toastTimer = null;
     let deferredInstallPrompt = null;
     let wasRunningCampaign = false;
+
+    // 6-Digit PIN Lock Screen Runtime State
+    let pinInputBuffer = '';
+    let isVerifyingPin = false;
+    let isDashboardUnlocked = !SERVER_PIN_REQUIRED;
+    let pinCooldownTimer = null;
 
     // Selected outgoing recipients [{ number: '919876543210', name: 'Ravi' }]
     const selectedRecipients = [];
@@ -2991,6 +4945,231 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           navigator.vibrate(pattern);
         }
       } catch {}
+    }
+
+    // LocalStorage PIN Token Helpers (Zero-friction seamless auto-login)
+    function getStoredPinToken() {
+      try {
+        return localStorage.getItem(PIN_STORAGE_KEY) || '';
+      } catch {
+        return '';
+      }
+    }
+
+    function setStoredPinToken(token) {
+      try {
+        if (token) localStorage.setItem(PIN_STORAGE_KEY, token);
+        else localStorage.removeItem(PIN_STORAGE_KEY);
+      } catch {}
+    }
+
+    function withAuthQuery(url) {
+      const token = getStoredPinToken();
+      if (!token) return url;
+      return url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+    }
+
+    // Authenticated fetch wrapper — injects X-Dashboard-Token silently in the background
+    async function authFetch(url, options = {}) {
+      const token = getStoredPinToken();
+      const headers = new Headers(options.headers || {});
+      if (token) headers.set('X-Dashboard-Token', token);
+      const res = await fetch(url, { ...options, headers });
+      if (res.status === 401 && SERVER_PIN_REQUIRED) {
+        handleAuthExpired();
+      }
+      return res;
+    }
+
+    function renderPinDots(isError = false) {
+      const dots = document.querySelectorAll('#pinDots .pin-dot');
+      dots.forEach((dot, idx) => {
+        dot.classList.toggle('filled', !isError && idx < pinInputBuffer.length);
+        dot.classList.toggle('error', isError);
+      });
+    }
+
+    function setPinMessage(msg = '', isInfo = false) {
+      const el = document.getElementById('pinMsg');
+      if (!el) return;
+      el.textContent = msg;
+      el.className = 'pin-msg' + (isInfo ? ' info' : '');
+    }
+
+    function showPinOverlay(message = '') {
+      isDashboardUnlocked = false;
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      pinInputBuffer = '';
+      renderPinDots(false);
+      setPinMessage(message, false);
+      document.getElementById('pinOverlay').classList.remove('hidden');
+      document.getElementById('lockBtn').classList.add('hidden');
+    }
+
+    function hidePinOverlay() {
+      isDashboardUnlocked = true;
+      pinInputBuffer = '';
+      renderPinDots(false);
+      setPinMessage('', false);
+      document.getElementById('pinOverlay').classList.add('hidden');
+      if (SERVER_PIN_REQUIRED) {
+        document.getElementById('lockBtn').classList.remove('hidden');
+      }
+    }
+
+    function handleAuthExpired() {
+      setStoredPinToken('');
+      showPinOverlay('Session expired. Enter PIN to unlock.');
+    }
+
+    function lockApp() {
+      if (!SERVER_PIN_REQUIRED) return;
+      haptic([20, 35, 20]);
+      setStoredPinToken('');
+      showPinOverlay('');
+    }
+
+    function startPinCooldown(seconds) {
+      if (pinCooldownTimer) clearInterval(pinCooldownTimer);
+      let rem = seconds;
+      setPinMessage(\`Too many wrong attempts. Try again in \${rem}s.\`, false);
+      pinCooldownTimer = setInterval(() => {
+        rem -= 1;
+        if (rem <= 0) {
+          clearInterval(pinCooldownTimer);
+          pinCooldownTimer = null;
+          setPinMessage('', false);
+        } else {
+          setPinMessage(\`Too many wrong attempts. Try again in \${rem}s.\`, false);
+        }
+      }, 1000);
+    }
+
+    function pinPress(digit) {
+      if (isVerifyingPin || pinInputBuffer.length >= PIN_LENGTH) return;
+      haptic(12);
+      pinInputBuffer += String(digit);
+      setPinMessage('', false);
+      renderPinDots(false);
+      if (pinInputBuffer.length === PIN_LENGTH) {
+        submitPinBuffer();
+      }
+    }
+
+    function pinBackspace() {
+      if (isVerifyingPin || pinInputBuffer.length === 0) return;
+      haptic(8);
+      pinInputBuffer = pinInputBuffer.slice(0, -1);
+      renderPinDots(false);
+    }
+
+    function pinClear() {
+      if (isVerifyingPin || pinInputBuffer.length === 0) return;
+      haptic(10);
+      pinInputBuffer = '';
+      setPinMessage('', false);
+      renderPinDots(false);
+    }
+
+    async function submitPinBuffer() {
+      if (isVerifyingPin) return;
+      isVerifyingPin = true;
+      const attempt = pinInputBuffer;
+      setPinMessage('Verifying...', true);
+
+      try {
+        const res = await fetch('/api/auth/verify-pin', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ pin: attempt }),
+        });
+        const data = await res.json();
+
+        if (res.ok && data.ok) {
+          if (data.token) setStoredPinToken(data.token);
+          haptic([15, 35, 25]);
+          hidePinOverlay();
+          pollStatus();
+          return;
+        }
+
+        // Wrong PIN or rate-limited: vibrate + red shake + auto-clear
+        haptic([40, 50, 40, 50, 40]);
+        renderPinDots(true);
+        const dotsWrap = document.getElementById('pinDots');
+        dotsWrap.classList.remove('shake');
+        void dotsWrap.offsetWidth;
+        dotsWrap.classList.add('shake');
+
+        if (res.status === 429 && data.retryAfterSec) {
+          startPinCooldown(data.retryAfterSec);
+        } else {
+          setPinMessage(data.error || 'Incorrect PIN.', false);
+        }
+
+        setTimeout(() => {
+          pinInputBuffer = '';
+          renderPinDots(false);
+          dotsWrap.classList.remove('shake');
+          isVerifyingPin = false;
+        }, 420);
+        return;
+      } catch {
+        haptic([35, 50, 35]);
+        setPinMessage('Network error. Try again.', false);
+        pinInputBuffer = '';
+        renderPinDots(false);
+      }
+      isVerifyingPin = false;
+    }
+
+    // Physical keyboard support when PIN lock screen is active
+    document.addEventListener('keydown', (e) => {
+      const overlay = document.getElementById('pinOverlay');
+      if (!overlay || overlay.classList.contains('hidden')) return;
+      if (e.key >= '0' && e.key <= '9') {
+        e.preventDefault();
+        pinPress(e.key);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        pinBackspace();
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        pinClear();
+      }
+    });
+
+    // Seamless startup auth check: zero PIN flash when localStorage already has a valid token
+    async function bootstrapDashboardAuth() {
+      if (!SERVER_PIN_REQUIRED) {
+        hidePinOverlay();
+        pollStatus();
+        return;
+      }
+
+      const savedToken = getStoredPinToken();
+      if (!savedToken) {
+        showPinOverlay('');
+        return;
+      }
+
+      // Token exists in localStorage: stay unlocked seamlessly and verify silently in background
+      hidePinOverlay();
+      try {
+        const res = await fetch('/api/auth/check', {
+          headers: { 'X-Dashboard-Token': savedToken },
+        });
+        const data = await res.json();
+        if (data && data.pinRequired && !data.authenticated) {
+          setStoredPinToken('');
+          showPinOverlay('PIN changed on server. Enter new PIN.');
+          return;
+        }
+      } catch {}
+      pollStatus();
     }
 
     // Register PWA Service Worker & Capture Install Prompt
@@ -3442,16 +5621,36 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       badge.innerHTML = '<span class="dot"></span>' + (enabled ? 'Auto-Answer ON' : 'Auto-Answer OFF');
     }
 
+    function updateApiBadge(enabled) {
+      const badge = document.getElementById('apiStatusBadge');
+      if (!badge) return;
+      badge.className = 'badge ' + (enabled ? 'badge-api' : 'badge-muted');
+      badge.innerHTML = '<span class="dot"></span>' + (enabled ? 'API ON' : 'API PAUSED');
+    }
+
     async function toggleAutoAnswer() {
       haptic(12);
       toggleLockUntil = Date.now() + 2500;
       const enabled = document.getElementById('autoAnswerToggle').checked;
       updateAutoAnswerBadge(enabled);
-      await fetch('/api/toggle-auto-answer', {
+      await authFetch('/api/toggle-auto-answer', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled }),
       });
+    }
+
+    async function toggleApiEnabled() {
+      haptic(12);
+      apiToggleLockUntil = Date.now() + 2500;
+      const enabled = document.getElementById('apiEnabledToggle').checked;
+      updateApiBadge(enabled);
+      await authFetch('/api/toggle-api', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ enabled }),
+      });
+      showToast(enabled ? 'External Server API enabled.' : 'External Server API paused.', true);
     }
 
     async function uploadOutgoingAudio() {
@@ -3466,7 +5665,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       btn.textContent = 'Streaming & Compressing...';
 
       try {
-        const res = await fetch('/api/upload-audio', {
+        const res = await authFetch('/api/upload-audio', {
           method: 'POST',
           headers: {
             'Content-Type': file.type || 'application/octet-stream',
@@ -3478,7 +5677,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (!res.ok) throw new Error(data.error || 'Upload failed');
 
         const player = document.getElementById('audioPlayer');
-        player.src = data.audioUrl;
+        player.src = withAuthQuery(data.audioUrl);
         player.load();
         document.getElementById('previewLabel').textContent = data.audioSourceLabel;
         document.getElementById('previewBox').classList.remove('hidden');
@@ -3509,7 +5708,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       btn.textContent = 'Streaming & Compressing...';
 
       try {
-        const res = await fetch('/api/upload-custom-incoming', {
+        const res = await authFetch('/api/upload-custom-incoming', {
           method: 'POST',
           headers: {
             'Content-Type': file.type || 'application/octet-stream',
@@ -3523,7 +5722,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (data.customIncomingVersion) {
           lastCustomInVersion = data.customIncomingVersion;
           const inPlayer = document.getElementById('inAudioPlayer');
-          inPlayer.src = '/api/custom-incoming-audio?v=' + data.customIncomingVersion;
+          inPlayer.src = withAuthQuery('/api/custom-incoming-audio?v=' + data.customIncomingVersion);
           inPlayer.load();
           document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
           document.getElementById('inPreviewBox').classList.remove('hidden');
@@ -3549,7 +5748,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       btn.disabled = true;
       btn.textContent = 'Saving...';
       try {
-        const res = await fetch('/api/incoming-settings', {
+        const res = await authFetch('/api/incoming-settings', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -3568,7 +5767,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (data.customIncomingReady && data.customIncomingVersion) {
           lastCustomInVersion = data.customIncomingVersion;
           const inPlayer = document.getElementById('inAudioPlayer');
-          inPlayer.src = '/api/custom-incoming-audio?v=' + data.customIncomingVersion;
+          inPlayer.src = withAuthQuery('/api/custom-incoming-audio?v=' + data.customIncomingVersion);
           inPlayer.load();
           document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
           document.getElementById('inPreviewBox').classList.remove('hidden');
@@ -3595,7 +5794,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       btn.textContent = 'Generating Audio...';
 
       try {
-        const res = await fetch('/api/generate-audio', {
+        const res = await authFetch('/api/generate-audio', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ text, engine, voice }),
@@ -3604,7 +5803,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (!res.ok) throw new Error(data.error || 'Failed to generate audio');
 
         const player = document.getElementById('audioPlayer');
-        player.src = data.audioUrl;
+        player.src = withAuthQuery(data.audioUrl);
         player.load();
         document.getElementById('previewLabel').textContent = data.audioSourceLabel || 'Audio Ready — Preview before calling';
         document.getElementById('previewBox').classList.remove('hidden');
@@ -3641,7 +5840,7 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
       const delayValue = document.getElementById('delayValue').value;
       const delayUnit = document.getElementById('delayUnit').value;
 
-      const res = await fetch('/api/start-calls', {
+      const res = await authFetch('/api/start-calls', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ phone, repeatCount, delayValue, delayUnit }),
@@ -3651,24 +5850,109 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         showToast(data.error || 'Could not start calls');
       } else {
         haptic([15, 40, 25]);
+        if (data.queued) {
+          showToast(\`Added to queue (position #\${data.queuePosition}). Will start automatically.\`, true);
+        }
       }
       pollStatus();
     }
 
     async function cancelCalls() {
       haptic([30, 50, 30]);
-      await fetch('/api/cancel-calls', { method: 'POST' });
+      await authFetch('/api/cancel-calls', { method: 'POST' });
       pollStatus();
     }
 
     async function logoutWA() {
       if (!confirm('Disconnect WhatsApp and generate a new QR code?')) return;
       haptic([25, 40, 25]);
-      await fetch('/api/logout', { method: 'POST' });
+      await authFetch('/api/logout', { method: 'POST' });
       lastQrVersion = 0;
       document.getElementById('qrImg').classList.add('hidden');
       document.getElementById('qrMsg').textContent = 'Waiting for WhatsApp QR code...';
       pollStatus();
+    }
+
+    function renderLiveJobCard(campaign) {
+      const card = document.getElementById('liveJobCard');
+      const info = campaign && campaign.running ? campaign.activeJobInfo : null;
+      if (!info) {
+        card.classList.add('hidden');
+        lastActiveApiAudioVersion = 0;
+        return;
+      }
+
+      const isApi = info.source === 'api';
+      card.className = 'live-job-card' + (isApi ? '' : ' manual');
+
+      const srcBadge = document.getElementById('liveJobSourceBadge');
+      srcBadge.className = 'badge ' + (isApi ? 'badge-api' : 'badge-ok');
+      const labelText = isApi
+        ? info.callerTag
+          ? \`API • \${info.callerTag}\`
+          : 'API Call'
+        : 'Manual Call';
+      srcBadge.innerHTML = '';
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      srcBadge.appendChild(dot);
+      srcBadge.appendChild(document.createTextNode(labelText));
+
+      const qBadge = document.getElementById('liveJobQueueBadge');
+      const qLen = Number(campaign.queueLength) || 0;
+      if (qLen > 0) {
+        qBadge.textContent = \`+\${qLen} in queue\`;
+        qBadge.classList.remove('hidden');
+      } else {
+        qBadge.classList.add('hidden');
+      }
+
+      const phoneEl = document.getElementById('liveJobPhone');
+      const progressStr = campaign.totalCalls
+        ? \` (Call \${campaign.currentCall || 1} of \${campaign.totalCalls})\`
+        : '';
+      phoneEl.textContent = (info.currentPhone || 'Preparing...') + progressStr;
+
+      const metaEl = document.getElementById('liveJobMeta');
+      metaEl.innerHTML = '';
+      const pills = [
+        info.audioLabel,
+        \`Repeat: \${info.repeatCount}x\`,
+        \`Delay: \${info.delayLabel}\`,
+        \`Ring: \${info.ringTimeoutSec}s\`,
+      ];
+      if (info.followUpOnMissed) pills.push('Missed Follow-Up');
+      if (info.followUpOnAnswered) pills.push('Answered Follow-Up');
+
+      for (const p of pills) {
+        if (!p) continue;
+        const span = document.createElement('span');
+        span.className = 'meta-pill';
+        span.textContent = p;
+        metaEl.appendChild(span);
+      }
+
+      const textEl = document.getElementById('liveJobText');
+      if (info.textPreview) {
+        textEl.textContent = info.textPreview;
+        textEl.classList.remove('hidden');
+      } else {
+        textEl.classList.add('hidden');
+      }
+
+      const audioWrap = document.getElementById('liveJobAudioWrap');
+      if (isApi && info.audioReady && info.audioVersion) {
+        if (info.audioVersion !== lastActiveApiAudioVersion) {
+          lastActiveApiAudioVersion = info.audioVersion;
+          const p = document.getElementById('liveJobAudioPlayer');
+          p.src = withAuthQuery('/api/active-call-audio?v=' + info.audioVersion);
+          p.load();
+          document.getElementById('liveJobAudioLabel').textContent = 'API Call Audio — ' + info.audioLabel;
+        }
+        audioWrap.classList.remove('hidden');
+      } else {
+        audioWrap.classList.add('hidden');
+      }
     }
 
     function updateTimers() {
@@ -3706,15 +5990,16 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
 
     function scheduleNextPoll(isActive) {
       if (pollTimer) clearTimeout(pollTimer);
-      if (document.hidden) return;
+      if (document.hidden || !isDashboardUnlocked) return;
       pollTimer = setTimeout(pollStatus, isActive ? 2000 : 4500);
     }
 
     async function pollStatus() {
+      if (!isDashboardUnlocked) return;
       let isActive = false;
       try {
         const url = '/api/status?qrv=' + lastQrVersion + (settingsHydrated ? '' : '&hydrate=1');
-        const res = await fetch(url);
+        const res = await authFetch(url);
         if (!res.ok) throw new Error('status error');
         const data = await res.json();
 
@@ -3735,6 +6020,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           document.getElementById('outgoingMissedFollowUpCheck').checked = Boolean(s.outgoingMissedFollowUpEnabled);
           if (s.followUpText) {
             document.getElementById('followUpText').value = s.followUpText;
+          }
+          if (typeof s.apiEnabled === 'boolean') {
+            document.getElementById('apiEnabledToggle').checked = s.apiEnabled;
+            updateApiBadge(s.apiEnabled);
           }
         }
 
@@ -3778,6 +6067,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           document.getElementById('autoAnswerToggle').checked = data.autoAnswerEnabled;
           updateAutoAnswerBadge(data.autoAnswerEnabled);
         }
+        if (Date.now() > apiToggleLockUntil && typeof data.apiEnabled === 'boolean') {
+          document.getElementById('apiEnabledToggle').checked = data.apiEnabled;
+          updateApiBadge(data.apiEnabled);
+        }
+        document.getElementById('apiAuthHint').textContent = data.apiKeyConfigured
+          ? 'API Key protection is active (X-API-Key / Bearer token required).'
+          : 'Set API_KEY in Render environment variables to require authentication.';
+
         document.getElementById('lastIncomingText').textContent = data.lastIncomingInfo;
 
         const logBox = document.getElementById('incomingLogBox');
@@ -3785,10 +6082,15 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
           logBox.textContent = data.incomingLog.join('\\n');
         }
 
+        const outLogBox = document.getElementById('outgoingLogBox');
+        if (Array.isArray(data.outgoingLog) && data.outgoingLog.length > 0) {
+          outLogBox.textContent = data.outgoingLog.join('\\n');
+        }
+
         if (data.customIncomingReady && data.customIncomingVersion && data.customIncomingVersion !== lastCustomInVersion) {
           lastCustomInVersion = data.customIncomingVersion;
           const inPlayer = document.getElementById('inAudioPlayer');
-          inPlayer.src = '/api/custom-incoming-audio?v=' + data.customIncomingVersion;
+          inPlayer.src = withAuthQuery('/api/custom-incoming-audio?v=' + data.customIncomingVersion);
           document.getElementById('inPreviewLabel').textContent = data.customIncomingLabel || 'Custom Incoming Audio Ready';
           document.getElementById('inPreviewBox').classList.remove('hidden');
         }
@@ -3796,28 +6098,36 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (data.audioReady && data.audioVersion !== lastAudioVersion) {
           lastAudioVersion = data.audioVersion;
           const player = document.getElementById('audioPlayer');
-          player.src = '/api/audio?v=' + data.audioVersion;
+          player.src = withAuthQuery('/api/audio?v=' + data.audioVersion);
           document.getElementById('previewLabel').textContent = data.audioSourceLabel || 'Audio Ready — Preview before calling';
           document.getElementById('previewBox').classList.remove('hidden');
         }
 
         const running = data.campaign.running;
-        if (wasRunningCampaign && !running && data.campaign.statusText && data.campaign.statusText.startsWith('Completed')) {
+        const isApiRunning = running && data.campaign.source === 'api';
+        if (wasRunningCampaign && !running && data.campaign.statusText && data.campaign.statusText.includes('Completed')) {
           haptic([15, 40, 25]);
         }
         wasRunningCampaign = running;
-        if (running) isActive = true;
+        if (running || (data.campaign.queueLength || 0) > 0) isActive = true;
         nextCallTimestamp = data.campaign.nextCallAt;
         document.getElementById('statusText').textContent = data.campaign.statusText;
-        document.getElementById('statusBox').classList.toggle('active', running);
+        const statusBox = document.getElementById('statusBox');
+        statusBox.className = 'status-box' + (isApiRunning ? ' active-api' : running ? ' active' : '');
 
         const callBtn = document.getElementById('callBtn');
-        callBtn.disabled = running;
-        callBtn.textContent = running ? 'Currently Calling...' : 'Start Calling';
+        callBtn.disabled = false;
+        callBtn.textContent = isApiRunning
+          ? 'Add to Queue (API Call Active)'
+          : running
+          ? 'Add to Queue (Call Active)'
+          : 'Start Calling';
 
-        document.getElementById('genBtn').disabled = running;
-        document.getElementById('uploadOutBtn').disabled = running;
+        document.getElementById('genBtn').disabled = running && !isApiRunning;
+        document.getElementById('uploadOutBtn').disabled = running && !isApiRunning;
         document.getElementById('cancelBtn').classList.toggle('hidden', !running);
+
+        renderLiveJobCard(data.campaign);
 
         // Render 5-minute Last Called Contact Status Card
         const lc = data.lastCallSummary;
@@ -3825,6 +6135,14 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
         if (lc && lc.expiresAt > Date.now()) {
           lastCallExpiresAt = lc.expiresAt;
           document.getElementById('lastCallPhone').textContent = lc.phone;
+          const srcChip = document.getElementById('lastCallSourceChip');
+          const isApiLast = lc.source === 'api';
+          srcChip.className = 'source-chip ' + (isApiLast ? 'api' : 'ui');
+          srcChip.textContent = isApiLast
+            ? lc.callerTag
+              ? \`API • \${lc.callerTag}\`
+              : 'API'
+            : 'Manual';
           const badge = document.getElementById('lastCallBadge');
           badge.className = 'badge badge-' + (lc.statusType || 'muted');
           badge.innerHTML = '';
@@ -3848,10 +6166,10 @@ const DASHBOARD_HTML = `<!DOCTYPE html>
     }
 
     document.addEventListener('visibilitychange', () => {
-      if (!document.hidden) pollStatus();
+      if (!document.hidden && isDashboardUnlocked) pollStatus();
     });
 
-    pollStatus();
+    bootstrapDashboardAuth();
   </script>
 </body>
 </html>`;
@@ -3872,7 +6190,7 @@ async function shutdown(signal) {
   isShuttingDown = true;
   console.log(`[Shutdown] Received ${signal}. Cleaning up...`);
 
-  cancelActiveCampaign();
+  cancelActiveCampaign(true);
   teardownWhatsApp();
 
   if (server) {
